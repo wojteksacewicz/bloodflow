@@ -1,0 +1,257 @@
+/// Validates a command, sends it to the worker, and in the worker runs it against one browser.
+namespace bloodflow
+
+pub fn dispatch.takes_json(args: [str]) -> bool {
+    words.any(args, [
+        "image|video|upload|library|download|recover", "plan|check|upscale|design *", "project create",
+        "batch start|plan|run", "clip * *", "options * *",
+    ])
+}
+
+pub fn dispatch.optional_json(args: [str]) -> bool { words.any(args, ["options * *", "library"]) }
+
+pub fn dispatch.field_id(input: J, key: str) -> std.Uuid fails { Stop } {
+    let raw = fault.some(input.copy_at(key).text(), "missing UUID")?
+    let id = fault.some(json.parse_id(raw), "invalid UUID")?
+    fault.need(id != std.Uuid.nil(), "empty UUID")?
+    id
+}
+
+priv fn dispatch.fresh(input: J) needs { Sys } fails { Stop } {
+    let id = dispatch.field_id(input, "id")?
+    fault.need(!host.try_exists(host.join(host.home()?, id.text()))?, "duplicate job id, use status")?
+}
+
+pub fn dispatch.route(args: [str], move input: J) -> J needs { Sys } fails { Stop } {
+    dispatch.route_owned(args, input, .None, [])?
+}
+
+pub fn dispatch.row(mode: str, move input: J, batch_id: std.Uuid, digests: Vec<str>) -> J needs { Sys } fails { Stop } {
+    fault.need(is_mode(mode), "unknown batch row mode")?
+    dispatch.route_owned([mode.clone()], input, .Some(batch_id), digests)?
+}
+
+priv fn dispatch.route_owned(args: [str], move input: J, owner: Option<std.Uuid>, given: Vec<str>) -> J needs { Sys } fails { Stop } {
+    let digests = given.clone()
+    if words.like(args, "batch ..") { return batch.run(args, input)? }
+    if words.like(args, "design *") { return design.run(args[1], input)? }
+    if words.like(args, "upscale plan") { return exports.plan(input)? }
+    if words.like(args, "clip * plan") { return clips.plan(args[1], input)? }
+    if words.like(args, "doctor") { return dispatch.doctor()? }
+    if words.like(args, "download|library|recover") {
+        if catalog.local(args, mut input)? is .Some(found) { return found }
+        fault.need(!words.like(args, "library"), "no local library")?
+    }
+    if words.like(args, "stop") { return worker.send(args, input, owner, digests)? }
+    let cwd = host.cwd()?
+    for field in ["out", "path"] {
+        let raw = input.copy_at(field)
+        if raw.text() is .Some(t) {
+            fault.need(!t.is_empty(), "empty path")?
+            input.set(field, json.s(host.join(cwd, t.to_owned())))
+        }
+    }
+    for key in ["refs", "frames"] {
+        let raw = input.copy_at(key)
+        if !raw.is_list() { continue }
+        let paths: Vec<J> = []
+        for p in raw.items() { paths.push(match p.text() { .Some(t) => json.s(host.join(cwd, t.to_owned())), .None => p.to_owned() }) }
+        input.set(key, json.list(paths))
+    }
+    let op = dispatch.prepare(args, input, Mode.configured()?, owner)?
+    if owner.is_none() && op is .Generate { job: j, .. } {
+        let seen: std.SecureMap<str, str> = fault.io(try std.SecureMap.new())?
+        digests = j.validate_files(mut seen)?
+        if j.bound() { input.set("project", json.id(j.project)) }
+    }
+    if words.like(args, "upload") { digests.push(assets.validate_upload(input)?) }
+    if words.any(args, ["image|video", "upscale run"]) {
+        if input.is_text_at("out") { output.preflight(input.word("out"))? }
+    }
+    match (try worker.send(args, input, owner, digests)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !input.has("id") { fail e }
+            let report = app.response(Result<J, Stop>.Err(e))
+            if report.is_at("code", "invalid_request") && owner.is_some() { report.set("code", json.s("failed_before_submit")) }
+            report.set("id", input.copy_at("id"))
+            fail fault.report(report)
+        },
+    }
+}
+
+priv enum Operation {
+    Projects,
+    Discover { project: Option<std.Uuid> },
+    Balance,
+    Models { project: std.Uuid },
+    Generate { job: Job, plan: J, submit: bool },
+    Export { project: std.Uuid, submit: bool },
+    Upload { project: std.Uuid },
+    Fetch { project: std.Uuid },
+    Clip { project: std.Uuid, submit: bool },
+}
+
+priv fn dispatch.prepare(args: [str], input: J, mode: Mode, owner: Option<std.Uuid>) -> Operation needs { Sys } fails { Stop } {
+    let op = dispatch.choose(args, input, mode, owner)?
+    if words.any(args, ["image|video", "clip * run", "upscale run"]) {
+        request.require_tools(args[0] == "video" || args[0] == "clip" || input.is_at("mode", "video"))?
+    }
+    op
+}
+
+priv fn dispatch.choose(args: [str], input: J, mode: Mode, owner: Option<std.Uuid>) -> Operation needs { Sys } fails { Stop } {
+    if words.like(args, "projects") { return .Projects }
+    if words.like(args, "models image|video *") {
+        let id = app.uuid(args[2])?
+        fault.need(id != std.Uuid.nil(), "empty project ID")?
+        return .Models { project: id }
+    }
+    if words.any(args, ["options * *", "doctor live --deep *"]) {
+        discovery.validate(args, input)?
+        return .Discover { project: .Some(app.uuid(args[args.len() - 1])?) }
+    }
+    if words.any(args, ["doctor live", "credits", "project create"]) {
+        discovery.validate(args, input)?
+        if args[0] == "project" { batch.ensure_owner(dispatch.field_id(input, "id")?, .None)? }
+        return if args[0] == "credits" { .Balance } else { .Discover { project: .None } }
+    }
+    if words.like(args, "upload") {
+        assets.validate_upload_fields(input)?
+        batch.ensure_owner(dispatch.field_id(input, "id")?, .None)?
+        return .Upload { project: dispatch.field_id(input, "project")? }
+    }
+    if words.like(args, "download|recover") { return .Fetch { project: dispatch.field_id(input, "project")? } }
+    if words.like(args, "upscale run|options") {
+        let submit = args[1] == "run"
+        exports.preflight(input, submit)?
+        return .Export { project: dispatch.field_id(input, "project")?, submit }
+    }
+    if words.like(args, "clip extend|edit run|check") {
+        let submit = args[2] == "run"
+        let _ = clips.plan(args[1], input)?
+        if submit {
+            dispatch.fresh(input)?
+            batch.ensure_owner(dispatch.field_id(input, "id")?, .None)?
+            fault.need((input.uint_at("max_credits") ?? 0) > 0, "credit_guard")?
+        }
+        return .Clip { project: dispatch.field_id(input, "project")?, submit }
+    }
+    if !words.any(args, ["check image|video", "image|video"]) { fail fault.stop("use bloodflow --help") }
+    let submit = args.len() == 1
+    let kind = args[args.len() - 1].clone()
+    if submit { dispatch.fresh(input)? }
+    let (j, plan) = job.parse(kind, input, mode)?
+    if j.bound() && j.project == std.Uuid.nil() {
+        let known = match owner { .Some(id) => batch.default_project(id)?, .None => project.previous()? }
+        let resolved = fault.some(known, "no previous project, specify an existing project")?
+        j.validate_project(resolved)?
+        j.project = resolved
+    }
+    if submit {
+        batch.ensure_owner(dispatch.field_id(input, "id")?, owner)?
+        j.batch_id = owner
+        if kind == "video" { fault.need(j.max_credits > 0, "credit_guard: set max_credits or BLOODFLOW_VIDEO_BUDGET")? }
+    }
+    .Generate { job: j, plan, submit }
+}
+
+priv fn dispatch.open(op: Operation, mode: Mode) -> Browser needs { Sys } fails { Stop } {
+    match op {
+        .Projects => Browser.open(.None, mode)?,
+        .Balance => Browser.credits(mode)?,
+        .Discover { project: id } => Browser.open(id, mode)?,
+        .Generate { job: j, submit, .. } => if j.project == std.Uuid.nil() {
+            project.open(mode, OpenPolicy { submit, bound: j.bound() }, j.batch_id)?
+        } else { Browser.open(.Some(j.project), mode)? },
+        .Export { project: id, .. } | .Clip { project: id, .. } => Browser.open(.Some(id), mode)?,
+        .Upload { project: id } | .Models { project: id } | .Fetch { project: id } => Browser.open(.Some(id), mode)?,
+    }
+}
+
+pub fn dispatch.execute(args: [str], move input: J, mode: Mode, owner: Option<std.Uuid>, digests: Vec<str>) -> J needs { Sys } fails { Stop } {
+    let start = host.now()
+    if words.like(args, "download|recover") {
+        if catalog.local(args, mut input)? is .Some(found) { return found }
+    }
+    let op = dispatch.prepare(args, input, mode, owner)?
+    let b = match (try dispatch.open(op, mode)) {
+        .Ok(b) => b,
+        .Err(e) => {
+            let report = app.response(Result<J, Stop>.Err(e))
+            if report.is_at("code", "invalid_request") { report.set("code", json.s("failed_before_submit")) }
+            report.set("submitted", json.b(false))
+            fail fault.report(report)
+        },
+    }
+    let outcome = try dispatch.perform(mut b, args, mut input, op, digests, start)
+    b.close()
+    let result = fault.pass(move outcome)?
+    fault.need(result.is_obj(), "invalid operation result")?
+    result.set("browser_mode", json.s(mode.name()))
+    result.set("warm", json.b(false))
+    result.set("elapsed_ms", json.n(host.since_ms(start)))
+    result
+}
+
+priv fn dispatch.perform(mut b: Browser, args: [str], mut input: J, move op: Operation, digests: Vec<str>, start: u64) -> J needs { Sys } fails { Stop } {
+    match move op {
+        .Projects => b.action("projects", json.obj())?,
+        .Discover { .. } | .Balance => discovery.run(mut b, args, input)?,
+        .Models { project: id } => {
+            let models = b.action("models", json.of([("project", json.id(id)), ("mode", json.s(args[1]))]))?
+            flow.escape(mut b)?
+            flow.close_settings(mut b)?
+            models
+        },
+        .Generate { job: j, plan, submit } => {
+            let id = fault.some(b.project, "missing generation project")?
+            j.project = id
+            j.digests = digests.clone()
+            plan.set("project", json.id(id))
+            let result = flow.execute(mut b, j, plan, submit, start)?
+            if submit && result.is_at("state", "complete") && !(try project.remember(id)).is_ok() {
+                result.set("warning", json.s("could not save last project"))
+            }
+            result
+        },
+        .Export { submit, .. } => exports.run(mut b, input, submit)?,
+        .Upload { .. } => {
+            fault.need(!digests.is_empty(), "missing upload digest")?
+            assets.upload(mut b, input, digests[0])?
+        },
+        .Fetch { .. } => catalog.remote(mut b, args, mut input)?,
+        .Clip { submit, .. } => clips.run(mut b, args[1], input, submit)?,
+    }
+}
+
+priv fn dispatch.busy(root: str) -> bool needs { Sys } fails { Stop } {
+    let lock = host.open_lock(host.join(root, "lock"))?
+    defer host.close(move lock)
+    host.is_symlink(host.join(root, "profile/SingletonLock")) || !host.try_lock(lock)?
+}
+
+priv fn dispatch.doctor() -> J needs { Sys } fails { Stop } {
+    let mode = Mode.configured()?
+    let root = host.home()?
+    let profile = host.is_dir(host.join(root, "profile"))
+    let display = !std.os.linux() || mode == .Headless || (host.available("Xvfb") && host.available("xauth") && host.available("/usr/bin/xvfb-run"))
+    let private = host.is_private(root)?
+    let busy = dispatch.busy(root)?
+    let found = try pin.resolve(root, private && !busy, .None)
+    let chrome = found.is_ok()
+    let next = if !private { "check_permissions" } else if !chrome { "set_browser" } else if !display { "use_headless" }
+        else if busy { "wait" } else if !profile { "login" } else { "doctor_live" }
+    let out = json.of([
+        ("version", json.s(VERSION)), ("browser_mode", json.s(mode.name())), ("chrome", json.b(chrome)), ("display", json.b(display)),
+        ("profile_present", json.b(profile)), ("profile_busy", json.b(busy)), ("private_home", json.b(private)), ("next", json.s(next)),
+        ("curl", json.b(host.available("curl"))), ("ffprobe", json.b(host.available("ffprobe"))),
+        ("session_checked", json.b(false)), ("live_verified", json.b(false)),
+    ])
+    match found {
+        .Ok(p) => out.set("chrome_version", json.s(p.version)),
+        .Err(e) => out.set("chrome_error", json.s(e.head())),
+    }
+    if next == "login" { out.set("command", json.s("bloodflow login")) }
+    out
+}

@@ -1,0 +1,68 @@
+/// File name comparison the way macOS does it: `é` is one name however it was typed.
+namespace bloodflow
+
+/// How many entries of a sorted table are at most `n`.
+priv fn names.rank(table: [u32], n: u32) -> u64 {
+    let low: u64 = 0
+    let high = table.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if table[mid] <= n { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn names.class(c: u32) -> u8 {
+    let i = names.rank(nfd.FIRST, c)
+    if i > 0 && c <= nfd.LAST[i - 1] { nfd.CLASS[i - 1] } else { 0 }
+}
+
+/// Appends one character, keeping combining marks in their canonical order.
+priv fn names.place(mut out: Vec<u32>, c: u32) {
+    out.push(c)
+    let class = names.class(c)
+    if class == 0 { return }
+    let i = out.len() - 1
+    while i > 0 && names.class(out[i - 1]) > class {
+        out[i] = out[i - 1]
+        i -= 1
+    }
+    out[i] = c
+}
+
+/// The canonical decomposition of `text` (Unicode NFD).
+pub fn names.decompose(text: str) -> str {
+    let raw: [u8] = text
+    let ascii = for b in raw { if b >= 128 { break false } } else { true }
+    if ascii { return text.clone() }
+    let out = Vec.with_capacity<u32>(raw.len())
+    for scalar in text.chars() {
+        let c: u32 = scalar
+        if c < 192 {
+            out.push(c)
+            continue
+        }
+        if c >= 44032 && c <= 55203 {
+            let n = c - 44032
+            out.push(4352 + n / 588)
+            out.push(4449 + n % 588 / 28)
+            if n % 28 > 0 { out.push(4519 + n % 28) }
+            continue
+        }
+        let i = names.rank(nfd.FROM, c)
+        if i == 0 || nfd.FROM[i - 1] != c {
+            names.place(mut out, c)
+            continue
+        }
+        for at in nfd.STARTS[i - 1].to_u64()..nfd.STARTS[i].to_u64() { names.place(mut out, nfd.PARTS[at]) }
+    }
+    let result = ""
+    for c in out { std.text.push_scalar(mut result, c) }
+    result
+}
+
+test "names that differ only in how accents are stored are the same" {
+    for (typed, stored) in [("café", "cafe\u{301}"), ("ệ", "e\u{323}\u{302}"), ("e\u{302}\u{323}", "e\u{323}\u{302}"), ("한각", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1161}\u{11a8}"), ("Å", "A\u{30a}"), ("plain.png", "plain.png"), ("łódź", "ło\u{301}dz\u{301}")] {
+        assert names.decompose(typed) == stored
+    }
+}

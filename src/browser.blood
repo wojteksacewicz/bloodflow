@@ -1,0 +1,596 @@
+/// Drives one Chrome tab over DevTools: runs the page scripts, follows Flow's requests and blocks
+/// any that a guard does not allow.
+namespace bloodflow
+
+pub const browser.FLOW: str = "https://flow.google.com"
+
+pub const browser.VISIBLE_CHALLENGE_JS: str = r#"[...document.querySelectorAll('iframe[src*="recaptcha/api2/bframe"]')].some(e=>{const r=e.getBoundingClientRect();if(r.width<=10||r.height<=10)return false;for(let p=e;p;p=p.parentElement){const s=getComputedStyle(p);if(s.visibility==='hidden'||s.display==='none'||s.opacity==='0')return false}return true})"#
+
+pub struct Reply { id: str, status: u64 = 0, rpc: Option<str> = .None, matched: bool = false }
+
+priv struct ImageRequest { url: str, id: Option<str> = .None }
+
+/// Close it with [[Browser.close]]: that ends Chrome and frees the profile.
+pub struct Browser {
+    project: Option<std.Uuid>,
+    mode: Mode,
+    guard: Option<Guard> = .None,
+    responses: Vec<Reply> = [],
+    submit_requests: u64 = 0,
+    chooser: Option<u64> = .None,
+    pipe: Pipe,
+    lock: i32,
+    session: J = .Null,
+    seq: u64 = 0,
+    image: Option<ImageRequest> = .None,
+    pending: Vec<Reply> = [],
+    rng: u64 = 1,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+priv fn browser.is_batch(url: str) -> bool {
+    let end = url.find("?") ?? url.len()
+    url.starts_with("https://flow.google.com/") && url[0..end].ends_with("/batchexecute")
+}
+
+priv fn browser.query(url: str) -> str {
+    let at = url.find("?") ?? url.len()
+    if at < url.len() { url[at + 1..url.len()].clone() } else { "" }
+}
+
+/// Name and value pairs of a form-encoded body or query, decoded.
+pub fn browser.form(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in text.split("&") {
+        if part.is_empty() { continue }
+        let cut = part.find("=") ?? part.len()
+        let key = ""
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut key, part[0..cut])
+        if cut < part.len() { std.enc.push_percent_decode_form_lossy(mut value, part[cut + 1..part.len()]) }
+        out.push((key, value))
+    }
+    out
+}
+
+pub fn browser.form_values(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (key, value) in move browser.form(text) { if key == name { out.push(value) } }
+    out
+}
+
+pub fn browser.submit_count(url: str) -> u64 {
+    let n: u64 = 0
+    for (key, ids) in browser.form(browser.query(url)) {
+        if key != "rpcids" { continue }
+        for id in ids.split(",") { if diagnostics.is_submit_rpc(id) { n += 1 } }
+    }
+    n
+}
+
+/// The one operation a request stands for, or nothing when that is ambiguous.
+priv fn browser.request_rpc(url: str) -> Option<str> {
+    let lists: Vec<str> = []
+    for part in browser.query(url).split("&") { if part.starts_with("rpcids=") { lists.push(part[7..part.len()].clone()) } }
+    if lists.len() != 1 { return .None }
+    let first: Option<str> = .None
+    let submits: Vec<str> = []
+    for id in move lists[0].replace("%2C", ",").replace("%2c", ",").split(",") {
+        if diagnostics.operation(id) == "" { continue }
+        if first.is_none() { first = .Some(id.clone()) }
+        if diagnostics.is_submit_rpc(id) { submits.push(id) }
+    }
+    if submits.len() > 1 { return .None }
+    if submits.len() == 1 { .Some(submits[0].clone()) } else { first }
+}
+
+priv fn browser.mentions(v: J, text: str) -> bool {
+    match v {
+        .List { items } => {
+            for x in items { if browser.mentions(x, text) { return true } }
+            false
+        },
+        .Obj { vals, .. } => {
+            for x in vals { if browser.mentions(x, text) { return true } }
+            false
+        },
+        .Str { v: t } => t == text,
+        _ => false,
+    }
+}
+
+/// Whether a request is provably this project's single submission.
+pub fn browser.tracks_submit(request: J, project: Option<std.Uuid>) -> bool {
+    let url = request.word("url")
+    let .Some(id) = browser.request_rpc(url) else { return false }
+    let .Some(wanted) = project else { return false }
+    let name = wanted.text()
+    if !diagnostics.is_submit_rpc(id) || !request.is_text_at("postData") { return false }
+    let body = request.word("postData")
+    let groups = browser.form_values(body, "f.req")
+    if groups.is_empty() { return body == name && !url.contains(",") && !words.lower(url).contains("%2c") }
+    if groups.len() > 1 { return false }
+    let parsed: Option<J> = try json.parse(groups[0])
+    let rows = parsed ?? J.Null
+    let submits: Vec<J> = []
+    for group in rows.items() {
+        for item in group.items() { if diagnostics.is_submit_rpc(item.word("0")) { submits.push(item.to_owned()) } }
+    }
+    if submits.len() != 1 || !submits[0].is_at("0", id) { return false }
+    let payload: Option<J> = try json.parse(submits[0].word("1"))
+    match payload { .Some(p) => browser.mentions(p, name), .None => false }
+}
+
+/// Chrome's command line up to its first page. `private_display` gives a headed Linux run its own Xvfb.
+pub fn browser.command(dir: str, private_display: bool) -> Vec<str> needs { Sys } fails { Stop } {
+    let binary = pin.resolve(host.parent(dir), true, .None)?.path
+    let argv: Vec<str> = if std.os.linux() && private_display {
+        ["/usr/bin/xvfb-run", "-a", "-s", "-screen 0 1440x1080x24 -nolisten tcp", binary, "--ozone-platform=x11"]
+    } else { [binary] }
+    for arg in ["--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"] { argv.push(arg.clone()) }
+    if std.os.linux() { argv.push("--disable-dev-shm-usage") }
+    argv.push("--user-data-dir=$dir")
+    argv
+}
+
+/// Takes the profile lock as a raw descriptor. [[Browser.close]] or [[pipe.shut]] releases it.
+pub fn browser.lock_profile() -> i32 needs { Sys } fails { Stop } {
+    let root = host.home()?
+    let raw = std.os.into_raw(host.open_lock(host.join(root, "lock"))?)
+    errdefer pipe.shut(raw)
+    let fd = std.os.from_raw(raw)
+    let free = try host.try_lock(fd)
+    let _ = std.os.into_raw(move fd)
+    fault.need(fault.pass(move free)?, "Flow profile busy, finish login or wait for the current job")?
+    fault.need(!host.is_symlink(host.join(root, "profile/SingletonLock")), "profile open in another browser")?
+    raw
+}
+
+pub fn browser.profile_dir() -> str needs { Sys } fails { Stop } { host.join(host.home()?, "profile") }
+
+/// Starts Chrome and takes over `lock`, which is released if that fails.
+pub fn Browser.spawn(move argv: Vec<str>, project: Option<std.Uuid>, mode: Mode, lock: i32) -> Browser needs { Sys } fails { Stop } {
+    argv.push("--remote-debugging-pipe")
+    argv.push("--window-size=1440,1080")
+    let seed = host.uuid()?
+    let p = pipe.spawn(argv)?
+    let b = Browser { project, mode, pipe: p, lock }
+    b.rng = std.num.max(seed.hi ^ seed.lo, 1)
+    b.x = b.between(420, 980).to_f64()
+    b.y = b.between(340, 720).to_f64()
+    b
+}
+
+priv fn Browser.launch(project: Option<std.Uuid>, mode: Mode, destination: str) -> Browser needs { Sys } fails { Stop } {
+    let lock = browser.lock_profile()?
+    match (try Browser.start(project, mode, destination, lock)) {
+        .Ok(b) => {
+            let first = try b.first_page()
+            b.settled(move first)?
+            b
+        },
+        .Err(e) => {
+            pipe.shut(lock)
+            fail e
+        },
+    }
+}
+
+priv fn Browser.start(project: Option<std.Uuid>, mode: Mode, destination: str, lock: i32) -> Browser needs { Sys } fails { Stop } {
+    let argv = browser.command(browser.profile_dir()?, mode == .Headed)?
+    if mode == .Headless { argv.push("--headless") }
+    argv.push(destination.clone())
+    Browser.spawn(argv, project, mode, lock)?
+}
+
+priv fn Browser.first_page(mut b: Browser) needs { Sys } fails { Stop } {
+    let targets = fault.ctx(try b.call("Target.getTargets", json.obj()), if b.mode == .Headed { "cannot start headed browser, check display" } else { "cannot start headless Chrome" })?
+    fault.need(targets.copy_at("targetInfos").is_list(), "no targets")?
+    let pages: Vec<str> = []
+    for t in targets.copy_at("targetInfos").items() { if t.is_at("type", "page") { pages.push(t.word("targetId")) } }
+    fault.need(!pages.is_empty(), "no browser page")?
+    fault.need(pages.len() == 1, "unexpected extra browser page")?
+    b.attach_page(pages[0])?
+}
+
+/// Closes the browser before passing on a failure.
+priv fn Browser.settled(mut b: Browser, move r: Result<(), Stop>) needs { Sys } fails { Stop } {
+    if move r is .Err(e) {
+        b.close()
+        fail e
+    }
+}
+
+pub fn Browser.open(project: Option<std.Uuid>, mode: Mode) -> Browser needs { Sys } fails { Stop } {
+    let url = match project { .Some(id) => "https://flow.google.com/project/${id.text()}", .None => "https://flow.google.com/" }
+    let b = Browser.launch(project, mode, url)?
+    let ready = try b.ready(browser.FLOW)
+    b.settled(move ready)?
+    b
+}
+
+/// Opens Flow with the network log on from the first request, which is where the balance arrives.
+pub fn Browser.credits(mode: Mode) -> Browser needs { Sys } fails { Stop } {
+    let b = Browser.launch(.None, mode, "about:blank")?
+    let ready = try b.navigate_home()
+    b.settled(move ready)?
+    b
+}
+
+priv fn Browser.navigate_home(mut b: Browser) needs { Sys } fails { Stop } {
+    let _ = b.call("Network.enable", json.obj())?
+    let went = b.call("Page.navigate", json.of([("url", json.s("https://flow.google.com/"))]))?
+    fault.need(went.null_at("errorText"), "Flow navigation failed")?
+    b.ready(browser.FLOW)?
+}
+
+pub fn Browser.close(mut b: Browser) needs { Sys } {
+    if b.pipe.pid > 0 {
+        let _ = (try b.pipe.send(json.of([("id", json.n(0)), ("method", json.s("Browser.close"))]), host.now() + 100 * host.MILLI)).is_ok()
+    }
+    b.pipe.close()
+    pipe.shut(b.lock)
+    b.lock = -1
+}
+
+pub fn Browser.attach_page(mut b: Browser, target: str) needs { Sys } fails { Stop } {
+    b.session = .Null
+    let got = b.call("Target.attachToTarget", json.of([("targetId", json.s(target)), ("flatten", json.b(true))]))?
+    b.session = got.copy_at("sessionId")
+    fault.need(b.session.is_text(), "missing browser session")?
+    let _ = b.call("Page.addScriptToEvaluateOnNewDocument", json.of([("source", json.s("if(navigator.webdriver)Object.defineProperty(Navigator.prototype,'webdriver',{get:()=>false})"))]))?
+    if b.mode == .Headless {
+        let _ = b.call("Emulation.setDeviceMetricsOverride", json.of([
+            ("width", json.n(1440)), ("height", json.n(900)), ("deviceScaleFactor", json.n(1)), ("mobile", json.b(false)),
+            ("screenWidth", json.n(1440)), ("screenHeight", json.n(1080)),
+        ]))?
+    }
+}
+
+pub fn Browser.has_session(b: Browser) -> bool { b.session.is_text() }
+
+/// Every open window and frame, asked of the browser itself instead of the attached page.
+pub fn Browser.targets(mut b: Browser) -> J needs { Sys } fails { Stop } {
+    let held = std.mem.replace(mut b.session, J.Null)
+    let reply = try b.call_until("Target.getTargets", json.obj(), host.now() + 5 * host.SECOND)
+    b.session = held
+    fault.pass(move reply)?.copy_at("targetInfos")
+}
+
+/// Waits until the Flow app at `origin` is usable, or says why it will not be.
+pub fn Browser.ready(mut b: Browser, origin: str) needs { Sys } fails { Stop } {
+    let deadline = host.now() + 30 * host.SECOND
+    while host.now() < deadline {
+        let response = b.call_until("Runtime.evaluate", json.of([
+            ("expression", json.s(scripts.ready_js())), ("returnByValue", json.b(true)), ("awaitPromise", json.b(true)), ("timeout", json.n(4000)),
+        ]), deadline)?
+        if response.is_null() {
+            host.sleep_ms(10)
+            continue
+        }
+        fault.need(response.null_at("exceptionDetails"), "page readiness check failed")?
+        let state = response.copy_at("result.value")
+        fault.need(!state.true_at("navigation_error"), "Chrome could not load the requested page")?
+        let here = state.is_at("origin", origin)
+        if state.is_at("origin", "https://accounts.google.com") || (here && state.is_at("path", "/about")) { fail fault.stop("owner login required") }
+        fault.need(!state.true_at("challenge"), "security challenge")?
+        if b.project.is_some() && here && state.true_at("missing") && !state.true_at("ready") { fail fault.no_project() }
+        if here && state.true_at("ready") {
+            if b.project is .Some(id) { fault.need(state.is_at("path", "/project/${id.text()}"), "wrong project")? }
+            return
+        }
+    }
+    fail fault.stop("Flow unavailable or signed out")
+}
+
+/// Reads every reply so far and refuses to go on after a warning or an unexpected submission.
+pub fn Browser.check_before_submit(mut b: Browser, video: bool) needs { Sys } fails { Stop } {
+    let deadline = host.now() + 30 * host.SECOND
+    loop {
+        for r in b.pending { fault.need(r.status != 403, "security challenge, inspect Flow")? }
+        fault.need(b.submit_requests == 0, "unexpected early submission")?
+        if b.responses.is_empty() { return }
+        for reply in std.mem.take(mut b.responses) {
+            fault.need(reply.status != 403, "security challenge, inspect Flow")?
+            if reply.status == 0 { continue }
+            let body = b.call_until("Network.getResponseBody", json.of([("requestId", json.s(reply.id))]), deadline)?
+            fault.need(body.is_text_at("body") && !body.true_at("base64Encoded"), "unreadable pre-submit response")?
+            let ignored: J = .Null
+            match (try diagnostics.inspect(body.word("body"), reply.status, .None, InspectOptions { video }, mut ignored)) {
+                .Err(e) => if security_stop(e.head()) { fail e },
+                .Ok(rows) => for row in rows { fault.need(!diagnostics.is_submit(row), "unexpected early submission")? },
+            }
+        }
+    }
+}
+
+pub fn Browser.begin_capture(mut b: Browser) {
+    b.submit_requests = 0
+    b.pending.clear()
+    b.responses.clear()
+}
+
+pub fn Browser.call(mut b: Browser, method: str, params: J) -> J needs { Sys } fails { Stop } {
+    b.call_until(method, params, host.now() + 60 * host.SECOND)?
+}
+
+/// Sends one command and handles every event that arrives before its answer.
+pub fn Browser.call_until(mut b: Browser, method: str, params: J, deadline: u64) -> J needs { Sys } fails { Stop } {
+    b.seq += 1
+    let request = json.of([("id", json.n(b.seq)), ("method", json.s(method)), ("params", params.clone())])
+    if !b.session.is_null() { request.set("sessionId", b.session.clone()) }
+    b.pipe.send(request, deadline)?
+    loop {
+        let msg = b.receive(deadline)?
+        if msg.uint_at("id") != .Some(b.seq) { continue }
+        if msg.null_at("error") { return msg.remove("result") ?? J.Null }
+        let text = msg.word("error.message")
+        let navigating = false
+        for hint in ["Execution context was destroyed", "Cannot find context", "Cannot find default execution context", "Inspected target navigated or closed", "Promise was collected"] {
+            if text.contains(hint) { navigating = true }
+        }
+        let code: i64 = match msg.at("error.code") { .Some(v) => v.sint() ?? 0, .None => 0 }
+        if (method == "Runtime.evaluate" && navigating && params.is_at("expression", scripts.ready_js())) || (method == "Network.getResponseBody" && code == -32000) { return .Null }
+        fail fault.stop("browser command failed: $method (${if navigating { "context changed" } else { "command rejected" }}, CDP $code)")
+    }
+}
+
+priv fn Browser.receive(mut b: Browser, deadline: u64) -> J needs { Sys } fails { Stop } {
+    let msg = b.pipe.receive(deadline)?
+    if msg.at("id") is .Some(id) && id.sint() == .Some(-1) { fault.need(msg.null_at("error"), "credit_guard: request interception failed")? }
+    if msg.copy_at("sessionId") != b.session { return msg }
+    let method = msg.word("method")
+    if method == "Fetch.requestPaused" { b.decide(msg, deadline)? }
+    if method == "Page.fileChooserOpened" { b.chooser = msg.uint_at("params.backendNodeId") }
+    if msg.is_text_at("params.requestId") { b.follow(method, msg.word("params.requestId"), msg)? }
+    msg
+}
+
+/// Lets an intercepted request go only when the current guard allows it.
+priv fn Browser.decide(mut b: Browser, msg: J, deadline: u64) needs { Sys } fails { Stop } {
+    fault.need(msg.is_text_at("params.requestId"), "missing intercepted request id")?
+    let allowed = false
+    let held = std.mem.replace(mut b.guard, Option<Guard>.None)
+    if move held is .Some(g) {
+        allowed = clips.allows(mut g, msg.copy_at("params.request"))
+        b.guard = .Some(g)
+    }
+    let params = json.of([("requestId", msg.copy_at("params.requestId"))])
+    if !allowed { params.set("errorReason", json.s("BlockedByClient")) }
+    b.pipe.send(json.of([
+        ("id", json.int(-1)), ("method", json.s(if allowed { "Fetch.continueRequest" } else { "Fetch.failRequest" })),
+        ("params", params), ("sessionId", b.session.clone()),
+    ]), deadline)?
+    fault.need(allowed, "credit_guard: blocked request, check job status")?
+}
+
+priv fn Browser.follow(mut b: Browser, method: str, id: str, msg: J) fails { Stop } {
+    let url = msg.word("params.request.url")
+    match method {
+        "Network.requestWillBeSent" => {
+            if b.image is .Some(want) && want.url == url && msg.is_at("params.type", "Image") {
+                fault.need(want.id.is_none() || want.id == .Some(id.clone()), "ambiguous image request")?
+                b.image = .Some(ImageRequest { url: url.clone(), id: .Some(id.clone()) })
+            }
+            if !msg.is_at("params.request.method", "POST") || !browser.is_batch(url) { return }
+            b.submit_requests += browser.submit_count(url)
+            let _ = b.take_pending(id)
+            b.pending.push(Reply { id: id.clone(), rpc: browser.request_rpc(url), matched: browser.tracks_submit(msg.copy_at("params.request"), b.project) })
+        },
+        "Network.responseReceived" => {
+            if !browser.is_batch(msg.word("params.response.url")) { return }
+            if b.take_pending(id) is .Some(r) {
+                r.status = (msg.float_at("params.response.status") ?? 0.0).to_u64()
+                b.pending.push(r)
+            }
+        },
+        "Network.loadingFinished" | "Network.loadingFailed" => {
+            if b.take_pending(id) is .Some(r) && (r.status != 0 || r.rpc.is_some()) { b.responses.push(r) }
+        },
+        _ => (),
+    }
+}
+
+priv fn Browser.take_pending(mut b: Browser, id: str) -> Option<Reply> {
+    for i in 0..b.pending.len() {
+        if b.pending[i].id == id { return try b.pending.remove(i) }
+    }
+    .None
+}
+
+/// The exact bytes of an image, loaded by the signed-in page itself.
+pub fn Browser.original_bytes(mut b: Browser, url: str) -> Vec<u8> needs { Sys } fails { Stop } {
+    let project = fault.some(b.project, "missing image project")?
+    let _ = b.action("grid", json.of([("project", json.id(project))]))?
+    let _ = b.call("Network.enable", json.of([("maxResourceBufferSize", json.n(25165824)), ("maxTotalBufferSize", json.n(33554432))]))?
+    b.image = .Some(ImageRequest { url: url.clone() })
+    let loaded = try b.eval("(async()=>{const img=new Image();img.src=${json.s(url).show()};await img.decode();return img.naturalWidth>0})()")
+    let seen = std.mem.replace(mut b.image, Option<ImageRequest>.None)
+    fault.need(fault.pass(move loaded)?.boolean() == .Some(true), "image did not load")?
+    let id: Option<str> = match seen { .Some(r) => r.id, .None => .None }
+    let known = fault.some(id, "unconfirmed image request")?
+    let body = b.call("Network.getResponseBody", json.of([("requestId", json.s(known))]))?
+    fault.need(body.true_at("base64Encoded"), "missing original image bytes")?
+    let text = fault.some(body.copy_at("body").text(), "missing image body")?
+    std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => fail fault.stop("invalid image encoding") }
+}
+
+pub fn Browser.await_reply(mut b: Browser, timeout_ms: u64) needs { Sys } fails { Stop } { b.await_event(timeout_ms, false)? }
+pub fn Browser.await_chooser(mut b: Browser) needs { Sys } fails { Stop } { b.await_event(3000, true)? }
+
+priv fn Browser.await_event(mut b: Browser, timeout_ms: u64, chooser: bool) needs { Sys } fails { Stop } {
+    let start = host.now()
+    loop {
+        let done = if chooser { b.chooser.is_some() } else { !b.responses.is_empty() }
+        let spent = host.since_ms(start)
+        if done || spent >= timeout_ms || !b.pipe.arrives(timeout_ms - spent)? { return }
+        let _ = b.receive(host.now() + 8 * host.SECOND)?
+    }
+}
+
+pub fn Browser.eval(mut b: Browser, expr: str) -> J needs { Sys } fails { Stop } { b.evaluate(expr, false)? }
+
+pub fn Browser.evaluate(mut b: Browser, expr: str, file_chooser: bool) -> J needs { Sys } fails { Stop } {
+    let r = b.call("Runtime.evaluate", json.of([
+        ("expression", json.s(expr)), ("returnByValue", json.b(true)), ("awaitPromise", json.b(true)),
+        ("timeout", json.n(45000)), ("userGesture", json.b(file_chooser)),
+    ]))?
+    fault.need(r.null_at("exceptionDetails"), "browser operation failed")?
+    r.copy_at("result.value")
+}
+
+priv fn browser.action_source() -> str { "(op,data)=>(${scripts.flow_js()})(op,data,${scripts.credits_js()})" }
+
+/// Keeps a grid reader in the page, so each poll sends only its handle.
+pub fn Browser.watch_grid(mut b: Browser, project: std.Uuid, video: bool) -> str needs { Sys } fails { Stop } {
+    let expr = "()=>(${browser.action_source()})(\"grid\",{project:${json.id(project).show()},poll:true,video:$video})"
+    let made = b.call("Runtime.evaluate", json.of([("expression", json.s(expr))]))?
+    fault.need(made.is_text_at("result.objectId"), "cannot observe result grid")?
+    made.word("result.objectId")
+}
+
+pub fn Browser.read_grid(mut b: Browser, handle: str) -> J needs { Sys } fails { Stop } {
+    let reply = b.call("Runtime.callFunctionOn", json.of([
+        ("objectId", json.s(handle)), ("functionDeclaration", json.s("function(){return this()}")),
+        ("returnByValue", json.b(true)), ("awaitPromise", json.b(true)),
+    ]))?
+    let value = reply.copy_at("result.value")
+    fault.need((reply.null_at("exceptionDetails") && value.copy_at("tiles").is_list()) || value.is_text_at("error"), "result grid unavailable")?
+    browser.action_result(value)?
+}
+
+@overflow(wrap)
+priv fn Browser.next_random(mut b: Browser) -> u64 {
+    let x = b.rng
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    b.rng = std.num.max(x, 1)
+    x * 2685821657736338717
+}
+
+priv fn Browser.between(mut b: Browser, min: u64, max: u64) -> u64 { if max <= min { min } else { min + b.next_random() % (max - min + 1) } }
+priv fn Browser.unit(mut b: Browser) -> f64 { (b.next_random() >> 11).to_f64() / 9007199254740992.0 }
+
+pub fn Browser.jitter(mut b: Browser, min_ms: u64, max_ms: u64) needs { Sys } { host.sleep_ms(b.between(min_ms, max_ms)) }
+
+priv fn Browser.mouse(mut b: Browser, kind: str, buttons: u64, x: f64, y: f64) needs { Sys } fails { Stop } {
+    let event = json.of([("type", json.s(kind)), ("x", json.f(x)), ("y", json.f(y))])
+    if kind != "mouseMoved" {
+        event.set("button", json.s("left"))
+        event.set("buttons", json.n(buttons))
+        event.set("clickCount", json.n(1))
+    }
+    let _ = b.call("Input.dispatchMouseEvent", event)?
+}
+
+pub fn Browser.click_point(mut b: Browser, x: f64, y: f64) needs { Sys } fails { Stop } {
+    let from_x = b.x
+    let from_y = b.y
+    for step in 1..=3 {
+        let t = step.to_f64() / 3.0
+        let wobble = if step < 3 { (b.unit() - 0.5) * 8.0 } else { 0.0 }
+        b.mouse("mouseMoved", 0, from_x + (x - from_x) * t + wobble, from_y + (y - from_y) * t + wobble)?
+        b.jitter(8, 18)
+    }
+    b.mouse("mousePressed", 1, x, y)?
+    b.jitter(25, 60)
+    b.mouse("mouseReleased", 0, x, y)?
+    b.x = x
+    b.y = y
+}
+
+priv fn Browser.near(mut b: Browser, size: Option<f64>) -> f64 {
+    match size { .Some(s) => (b.unit() * 2.0 - 1.0) * (if s * 0.15 < 4.0 { s * 0.15 } else { 4.0 }), .None => 0.0 }
+}
+
+/// Clicks near the middle of a box the page script measured.
+pub fn Browser.click_box(mut b: Browser, target: J) needs { Sys } fails { Stop } {
+    let x = fault.some(target.float_at("x"), "missing click x")?
+    let y = fault.some(target.float_at("y"), "missing click y")?
+    let dx = b.near(target.float_at("w"))
+    let dy = b.near(target.float_at("h"))
+    b.click_point(x + dx, y + dy)?
+}
+
+/// Presses and releases one key.
+pub fn Browser.press(mut b: Browser, key: str, code: u64) needs { Sys } fails { Stop } {
+    for kind in ["keyDown", "keyUp"] {
+        let _ = b.call("Input.dispatchKeyEvent", json.of([("type", json.s(kind)), ("key", json.s(key)), ("code", json.s(key)), ("windowsVirtualKeyCode", json.n(code))]))?
+    }
+}
+
+pub fn Browser.set_slider(mut b: Browser, steps: u64) needs { Sys } fails { Stop } {
+    b.press("Home", 36)?
+    b.jitter(20, 45)
+    for _ in 0..steps {
+        b.press("ArrowRight", 39)?
+        b.jitter(12, 28)
+    }
+}
+
+pub fn Browser.has_visible_challenge(mut b: Browser) -> bool needs { Sys } fails { Stop } {
+    b.eval(browser.VISIBLE_CHALLENGE_JS)?.boolean() == .Some(true)
+}
+
+/// Runs one step of the Flow page script, making the clicks it asks for until it settles.
+pub fn Browser.action(mut b: Browser, op: str, data: J) -> J needs { Sys } fails { Stop } {
+    let payload = if data.is_null() { json.obj() } else { data.clone() }
+    let resumed = false
+    let prep: u64 = 0
+    let prep_kind: Option<str> = .None
+    for _ in 0..32 {
+        if resumed { payload.set("_resumed", json.b(true)) } else { let _ = payload.remove("_resumed") }
+        if prep > 0 { payload.set("_prep", json.n(prep)) }
+        if prep_kind is .Some(kind) { payload.set("_prep_kind", json.s(kind)) } else { let _ = payload.remove("_prep_kind") }
+        let v = b.evaluate("(${browser.action_source()})(${json.s(op).show()},${payload.show()})", op == "upload")?
+        if v.copy_at("click").is_obj() {
+            b.click_box(v.copy_at("click"))?
+            if v.true_at("done") { return json.b(true) }
+            if v.is_text_at("prep") {
+                prep += 1
+                fault.need(prep <= 8, "Flow stopped: overlay or mode did not clear")?
+                prep_kind = .Some(v.word("prep"))
+                b.jitter(90, 170)
+            } else {
+                prep_kind = .None
+                resumed = true
+                b.jitter(45, 110)
+            }
+            continue
+        }
+        if v.copy_at("slider").is_obj() {
+            let steps = fault.some(v.uint_at("slider.steps"), "missing slider steps")?
+            b.click_box(v.copy_at("slider.box"))?
+            b.jitter(30, 70)
+            b.set_slider(steps)?
+            b.jitter(60, 130)
+            prep_kind = .None
+            resumed = true
+            continue
+        }
+        return browser.action_result(v)?
+    }
+    fail fault.stop("Flow stopped: control did not settle")
+}
+
+priv fn browser.action_result(move v: J) -> J fails { Stop } {
+    if v.is_text_at("error") {
+        let found = browser.describe(v.copy_at("dom"))
+        fail fault.stop(if found.is_empty() { "Flow stopped: ${v.word("error")}" } else { "Flow stopped: ${v.word("error")} ($found)" })
+    }
+    v
+}
+
+pub fn browser.describe(dom: J) -> str {
+    let parts: Vec<str> = []
+    for key in ["tags", "icons", "roles", "block"] {
+        let names: Vec<str> = []
+        for item in dom.copy_at(key).items() {
+            if item.text() is .Some(t) && !t.is_empty() && t.len() <= 40 && names.len() < 12 { names.push(t.to_owned()) }
+        }
+        if !names.is_empty() { parts.push("$key: [${std.text.join(names, ", ")}]") }
+    }
+    std.text.join(parts, "; ")
+}

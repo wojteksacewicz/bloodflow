@@ -1,0 +1,106 @@
+namespace bloodflow
+
+/// What a caller may need to tell apart after the message has been wrapped in context.
+@derive(Eq)
+pub enum fault.Kind {
+    Plain,
+    BadField,
+    NoProject,
+    Report { v: J },
+}
+
+/// `chain` runs from the outermost context to the root cause.
+pub struct Stop { kind: fault.Kind, chain: Vec<str>, code: i32 = 0 }
+
+pub fn fault.stop(msg: str) -> Stop { Stop { kind: .Plain, chain: [msg.clone()] } }
+
+pub fn fault.no_project() -> Stop { Stop { kind: .NoProject, chain: ["Flow project not found"] } }
+
+pub fn fault.bad_field(name: str) -> Stop { Stop { kind: .BadField, chain: ["invalid job field: $name"] } }
+
+pub fn fault.report(move v: J) -> Stop {
+    let text = (v.text_at("detail") ?? "Flow job stopped").to_owned()
+    Stop { kind: .Report { v }, chain: [text] }
+}
+
+pub fn Stop.head(e: Stop) -> str { e.chain[0].clone() }
+pub fn Stop.full(e: Stop) -> str { std.text.join(e.chain, ": ") }
+pub fn Stop.is_missing_file(e: Stop) -> bool { e.code == 2 }
+pub fn Stop.report_of(e: Stop) -> Option<view J> {
+    match e.kind { .Report { v } => .Some(v), _ => .None }
+}
+
+pub fn fault.need(ok: bool, msg: str) fails { Stop } {
+    if !ok { fail fault.stop(msg) }
+}
+
+/// Wraps a failure in one more line of context: `fault.ctx(try f(), "what failed")?`.
+pub fn fault.ctx<T>(move r: Result<T, Stop>, msg: str) -> T fails { Stop } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            let Stop { kind, chain, code } = move e
+            let all: Vec<str> = [msg.clone()]
+            for c in move chain { all.push(c) }
+            fail Stop { kind, chain: all, code }
+        },
+    }
+}
+
+pub fn fault.some<T>(move v: Option<T>, msg: str) -> T fails { Stop } {
+    match move v { .Some(x) => x, .None => fail fault.stop(msg) }
+}
+
+pub fn fault.errno(code: i32) -> Stop {
+    let text = match code {
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        9 => "Bad file descriptor",
+        13 => "Permission denied",
+        17 => "File exists",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        28 => "No space left on device",
+        32 => "Broken pipe",
+        _ => if code == std.os.ENOTEMPTY { "Directory not empty" }
+        else if code == std.os.ELOOP { "Too many levels of symbolic links" }
+        else if code == std.os.EAGAIN { "Resource temporarily unavailable" }
+        else if code == std.os.ENAMETOOLONG { "File name too long" }
+        else { "I/O error" },
+    }
+    Stop { kind: .Plain, chain: ["$text (os error $code)"], code }
+}
+
+pub fn fault.code_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => 2,
+        .Denied => 13,
+        .Exists => 17,
+        .NotDir => 20,
+        .IsDir => 21,
+        .Invalid => 22,
+        .BrokenPipe => 32,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .WouldBlock => std.os.EAGAIN,
+        .TimedOut => std.os.ETIMEDOUT,
+        .UnexpectedEof => 5,
+        .Other { code } => code,
+    }
+}
+
+/// Turns a file or process failure into a `Stop` worded the way Rust words it.
+pub fn fault.io<T>(move r: Result<T, std.sys.IoError>) -> T fails { Stop } {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => fail fault.errno(fault.code_of(e.kind)),
+    }
+}
+
+pub fn fault.os<T>(move r: Result<T, std.os.Errno>) -> T fails { Stop } {
+    match move r { .Ok(v) => v, .Err(e) => fail fault.errno(e.code) }
+}
+
+pub fn fault.pass<T>(move r: Result<T, Stop>) -> T fails { Stop } {
+    match move r { .Ok(v) => v, .Err(e) => fail e }
+}

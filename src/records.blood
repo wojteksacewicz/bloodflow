@@ -1,0 +1,100 @@
+namespace bloodflow
+
+pub struct ClipProgress { asset: Option<Asset> = .None, done: bool = false, url: Option<str> = .None }
+
+priv fn clips.uuid(v: J, path: str) -> Option<std.Uuid> {
+    let id = v.id_at(path)
+    if id == .Some(std.Uuid.nil()) { .None } else { id }
+}
+
+priv fn clips.scan(row: J, project: std.Uuid, media: Option<std.Uuid>, workflow: Option<std.Uuid>, mut found: Vec<J>) {
+    if !row.is_list() || found.len() >= 2 { return }
+    if row.id_at("1") == .Some(project) && row.copy_at("5").is_list() && clips.uuid(row,"0").is_some() && clips.uuid(row,"2").is_some() &&
+        (media.is_none() || row.id_at("2") == media) && (workflow.is_none() || row.id_at("0") == workflow) {
+        found.push(row.clone())
+    }
+    for child in row.items() { clips.scan(child, project, media, workflow, mut found) }
+}
+
+pub fn clips.selected(payload: J, g: Guard) -> Option<std.Uuid> fails { Stop } {
+    let current: Option<std.Uuid> = .None
+    for head in payload.copy_at("1").items() {
+        if head.id_at("0") == .Some(g.media) {
+            fault.need(current.is_none(),"ambiguous current clip")?
+            current = .Some(fault.some(clips.uuid(head,"3.4"),"invalid current workflow")?)
+        }
+    }
+    let found: Vec<J> = []
+    clips.scan(payload, g.project, .Some(g.media), current, mut found)
+    if found.is_empty() { return .None }
+    fault.need(current.is_some() || found.len() == 1,"multiple versions without a current clip")?
+    let row = found[0]
+    fault.need(row.copy_at("7.0").is_list() && (row.null_at("5.8") || row.uint_at("5.8.0") == .Some(3)) &&
+        !row.word("7.1.6").starts_with("image/"),"source must be a completed generated video")?
+    row.id_at("0")
+}
+
+pub fn ClipProgress.advance(mut state: ClipProgress, frame: J, g: Guard) fails { Stop } {
+    let submit = diagnostics.is_submit(frame)
+    if submit { fault.need(state.asset.is_none() && frame.is_at("1", g.rpc()),"unexpected clip submission")? }
+    else if state.asset.is_none() || state.done { return }
+    let raw = fault.some(frame.text_at("2"),"missing clip response")?
+    let .Ok(payload) = try json.parse(raw) else { fail fault.stop("invalid clip response") }
+    let found: Vec<J> = []
+    match state.asset {
+        .Some(a) => clips.scan(payload, g.project, .Some(a.media_id), a.workflow_id, mut found),
+        .None => clips.scan(payload, g.project, .None, .None, mut found),
+    }
+    if found.is_empty() { fault.need(!submit,"missing submitted clip record")?; return }
+    let row = found[0]
+    fault.need(found.len() == 1 && row.id_at("0") != g.expected,"ambiguous clip result")?
+    let bytes = row.uint_at("5.13")
+    let asset = Asset { media_id: fault.some(row.id_at("2"),"missing media ID")?, workflow_id: row.id_at("0"), bytes: if bytes == .Some(0) { .None } else { bytes } }
+    match row.uint_at("5.8.0") ?? 0 {
+        3 => {
+            state.done = true
+            let url = row.word("7.0.8")
+            if url.starts_with("https://flow-content.google/video/") { state.url = .Some(url) }
+        },
+        2 | 6 => (),
+        _ => fail fault.stop("Flow did not confirm clip generation"),
+    }
+    state.asset = .Some(asset)
+}
+
+pub fn clips.inspect(mut b: Browser, prior: bool, mut diag: J, source: Option<Guard>) -> (Option<std.Uuid>, Vec<J>) needs { Sys } fails { Stop } {
+    let workflow: Option<std.Uuid> = .None
+    let frames: Vec<J> = []
+    let replies = std.mem.replace(mut b.responses, [])
+    for r in replies {
+        let text = if r.status == 0 || r.status == 403 { "" } else { surfaces.body(mut b, r.id, true)? }
+        let issue: J = .Null
+        let rpc: Option<str> = if r.matched && b.submit_requests == 1 { r.rpc.clone() } else { .None }
+        let parsed = try diagnostics.inspect(text, r.status, rpc, InspectOptions { video: true, prior }, mut issue)
+        if !issue.is_null() { diag.set("response", issue) }
+        let rows = fault.pass(move parsed)?
+        if source is .Some(g) {
+            for f in surfaces.frames(text,"Zzl0ze") {
+                let raw = fault.some(f.text_at("2"),"missing clip listing")?
+                let .Ok(payload) = try json.parse(raw) else { fail fault.stop("invalid clip listing") }
+                if clips.selected(payload, g)? is .Some(id) {
+                    fault.need(workflow.is_none() || workflow == .Some(id),"clip changed during lookup")?
+                    workflow = .Some(id)
+                }
+            }
+        } else { for row in move rows { frames.push(row) } }
+    }
+    (workflow, frames)
+}
+
+pub fn clips.source(mut b: Browser, g: Guard) -> std.Uuid needs { Sys } fails { Stop } {
+    let start = host.now()
+    while host.since_ms(start) < 30000 {
+        b.await_reply(500)?
+        let diag = json.obj()
+        let (id, _) = clips.inspect(mut b, false, mut diag, .Some(g.clone()))?
+        if id is .Some(workflow) { return workflow }
+    }
+    fault.need(!b.has_visible_challenge()?,"security challenge")?
+    fail fault.stop("clip not confirmed in project")
+}

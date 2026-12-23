@@ -1,0 +1,125 @@
+/// Signing in and browsing by hand, in a visible window with the same profile the jobs use.
+namespace bloodflow
+
+const login.PROJECTS: str = "flow-projects-page button, flow-projects-grid button, flow-home-page button[role=tab], .settings-trigger-button, [contenteditable=true], a[href*=\"/project/\"]"
+
+priv fn login.verify() -> J needs { Sys } fails { Stop } {
+    let report = app.run(["doctor", "live"], .Null)?
+    fault.need(report.true_at("projects_page_ready"), "Flow access not verified")?
+    json.of([("signed_in", json.b(true)), ("session_checked", json.b(true)), ("submitted", json.b(false))])
+}
+
+priv fn login.has_display() -> bool needs { Sys } {
+    !std.os.linux() || host.env("DISPLAY").is_some() || host.env("WAYLAND_DISPLAY").is_some()
+}
+
+pub fn login.run() -> J needs { Sys } fails { Stop } {
+    fault.need(std.sys.Stdio.is_tty(0), "owner login requires a terminal and a private display")?
+    if host.is_dir(browser.profile_dir()?) {
+        std.sys.Stdio.eprintln("Checking your saved Flow session…")
+        match (try login.verify()) {
+            .Ok(report) => {
+                std.sys.Stdio.eprintln("Signed in. Flow is ready.")
+                return report
+            },
+            .Err(e) => if !e.head().contains("owner login required") { fail e },
+        }
+    }
+    fault.need(login.has_display(), "owner login requires a private display")?
+    let lock = browser.lock_profile()?
+    match (try login.window(lock)) {
+        .Ok(b) => {
+            let done = try login.wait(mut b, browser.FLOW, 900)
+            b.close()
+            fault.pass(move done)?
+        },
+        .Err(e) => {
+            pipe.shut(lock)
+            fail e
+        },
+    }
+    std.sys.Stdio.eprintln("Verifying your saved session…")
+    let result = login.verify()?
+    std.sys.Stdio.eprintln("Signed in. Flow is ready.")
+    result
+}
+
+priv fn login.window(lock: i32) -> Browser needs { Sys } fails { Stop } {
+    let argv = browser.command(browser.profile_dir()?, false)?
+    argv.push("https://flow.google.com/")
+    std.sys.Stdio.eprintln("Sign in to Google in the new Flow window. It will close automatically when your projects are ready.")
+    Browser.spawn(argv, .None, .Headed, lock)?
+}
+
+pub fn login.open(project: Option<std.Uuid>) -> J needs { Sys } fails { Stop } {
+    fault.need(std.sys.Stdio.is_tty(0), "open requires an interactive terminal and a private display")?
+    fault.need(login.has_display(), "open requires a display")?
+    let _ = worker.send(["stop"], .Null, .None, []) catch { Stop { .. } => J.Null }
+    let lock = browser.lock_profile()?
+    defer pipe.shut(lock)
+    let url = match project { .Some(id) => "https://flow.google.com/project/${id.text()}", .None => "https://flow.google.com/" }
+    let argv = browser.command(browser.profile_dir()?, false)?
+    argv.push(url.clone())
+    std.sys.Stdio.eprintln("Flow opened in Chrome. Close the browser window when finished.")
+    let cmd = std.sys.command(argv[0])
+    for arg in argv.view_of()[1..argv.len()] { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { .. } => fail fault.stop("browser launch failed")
+    }
+    let _ = std.sys.IoChild.wait(move child) catch { std.sys.IoError { .. } => .Code { code: 0 } }
+    json.of([("opened", json.b(true)), ("url", json.s(url)), ("closed", json.b(true))])
+}
+
+/// Waits until a Flow page is ready in any window, or the person closes the last one.
+pub fn login.wait(mut b: Browser, origin: str, seconds: u64) needs { Sys } fails { Stop } {
+    let deadline = host.now() + seconds * host.SECOND
+    let seen = b.has_session()
+    let attached = ""
+    let refused = ""
+    while host.now() < deadline {
+        if b.pipe.exited() { return }
+        let targets = match (try b.targets()) {
+            .Ok(v) => v,
+            .Err(e) => if e.head().contains("disconnected") || b.pipe.exited() { return } else { fail e },
+        }
+        fault.need(targets.is_list(), "missing login window list")?
+        let pages: u64 = 0
+        let page: Option<str> = .None
+        for t in targets.items() {
+            if !t.is_at("type", "page") { continue }
+            pages += 1
+            if page.is_none() && login.is_flow(t.word("url"), origin) { page = .Some(t.word("targetId")) }
+        }
+        if pages == 0 && seen { return }
+        if pages > 0 { seen = true }
+        if page is .Some(target) {
+            if attached != target {
+                if move (try b.attach_page(target)) is .Err(e) {
+                    if refused == target { fail e }
+                    refused = target
+                    attached = ""
+                    host.sleep_ms(400)
+                    continue
+                }
+                refused = ""
+                attached = target
+            }
+            if login.usable(mut b, origin) { return }
+        }
+        host.sleep_ms(400)
+    }
+    fail fault.stop("login timed out, run bloodflow login to continue")
+}
+
+priv fn login.is_flow(url: str, origin: str) -> bool {
+    let prefix = "$origin/"
+    if !url.starts_with(prefix) { return false }
+    let rest: view str = url[prefix.len()..url.len()]
+    rest.is_empty() || rest.starts_with("project/") || rest.starts_with("?")
+}
+
+priv fn login.usable(mut b: Browser, origin: str) -> bool needs { Sys } {
+    let check = "location.origin===${json.s(origin).show()} && !document.querySelector('[role=dialog],flow-upload-consent-dialog') && !(${browser.VISIBLE_CHALLENGE_JS}) && !!document.querySelector('${login.PROJECTS}')"
+    let reply: Option<J> = try b.call_until("Runtime.evaluate", json.of([("expression", json.s(check)), ("returnByValue", json.b(true))]), host.now() + 3 * host.SECOND)
+    match reply { .Some(r) => r.true_at("result.value"), .None => false }
+}

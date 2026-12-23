@@ -1,0 +1,141 @@
+/// Where finished media goes: checks a destination before anything is submitted, then publishes
+/// without overwriting.
+namespace bloodflow
+
+pub fn output.is_directory(path: str) -> bool needs { Sys } {
+    host.is_dir(path) || (!(try host.stat(path)).is_ok() && (host.extension(path).is_none() || path.ends_with("/")))
+}
+
+/// The resolved directory that will hold the output, which may not exist yet.
+pub fn output.parent(path: str) -> str needs { Sys } fails { Stop } {
+    fault.need(!path.ends_with("/."), "invalid output path ending in dot component")?
+    let absolute = host.join(host.cwd()?, path)
+    let dir = if output.is_directory(path) { absolute } else { host.parent(absolute) }
+    fault.need(!dir.is_empty(), "invalid output path")?
+    let missing: Vec<str> = []
+    while !host.try_exists(dir)? {
+        fault.need(!host.is_symlink(dir), "invalid output path")?
+        missing.push(fault.some(host.file_name(dir), "invalid output path")?)
+        dir = host.parent(dir)
+        fault.need(!dir.is_empty(), "invalid output path")?
+    }
+    fault.need(host.is_dir(dir), "output parent is not a directory")?
+    fault.need(host.writable(dir), "output directory is not writable")?
+    let resolved = host.canonical(dir)?
+    let store = host.canonical(host.home()?)?
+    fault.need(resolved != store && !resolved.starts_with("$store/"), "choose an output outside private storage")?
+    while !missing.is_empty() { resolved = host.join(resolved, missing.pop() ?? "") }
+    resolved
+}
+
+priv fn output.absent(path: str, taken: str, unreadable: str) needs { Sys } fails { Stop } {
+    match (try host.lstat(path)) {
+        .Ok(_) => fail fault.stop(taken),
+        .Err(e) => if !e.is_missing_file() { fault.ctx(Result<(), Stop>.Err(e), unreadable)? },
+    }
+}
+
+priv fn output.check_out(path: str, count: u64) needs { Sys } fails { Stop } {
+    fault.need(!path.is_empty(), "empty output path")?
+    for part in path.split("/") { fault.need(part.len() <= 255, "output path component too long")? }
+    if !output.is_directory(path) {
+        fault.need(count == 1, "multiple results require an output directory")?
+        output.absent(path, "output already exists", "cannot inspect output path")?
+    }
+    let _ = output.parent(path)?
+}
+
+priv fn output.prepare(path: str) needs { Sys } fails { Stop } {
+    let dir = output.parent(path)?
+    fault.io(try std.sys.Fs.make_dir_all(dir))?
+    fault.need(output.parent(path)? == dir, "output directory changed")?
+}
+
+/// Proves that the output directory can take a new file and a hard link, before any submission.
+pub fn output.preflight(path: str) needs { Sys } fails { Stop } {
+    output.prepare(path)?
+    let base = host.join(output.parent(path)?, ".${host.uuid()?.text()}")
+    let part = "$base.part"
+    let probe = "$base.probe"
+    fault.ctx(try output.touch(part), "cannot write to output directory")?
+    let linked = try host.hard_link(part, probe)
+    let cleaned = try host.remove(part)
+    fault.ctx(move linked, "cannot publish files in output directory")?
+    host.remove(probe)?
+    fault.pass(move cleaned)?
+}
+
+priv fn output.touch(path: str) needs { Sys } fails { Stop } {
+    let fd = host.open_new(path)?
+    host.close(move fd)
+}
+
+/// Every name an image could be saved under, since Flow picks the format.
+pub fn output.image_targets(path: str) -> Vec<str> {
+    let out: Vec<str> = [path.clone()]
+    let have = words.lower(host.extension(path) ?? "")
+    for ext in ["jpg", "png", "webp"] {
+        if have != ext && !(ext == "jpg" && have == "jpeg") { out.push(host.with_extension(path, ext)) }
+    }
+    out
+}
+
+pub fn output.check_copy(out: Option<str>, count: u64, video: bool) needs { Sys } fails { Stop } {
+    let .Some(path) = out else { return }
+    output.check_out(path, count)?
+    if output.is_directory(path) { return }
+    let suffix = words.lower(fault.some(host.extension(path), "missing output extension")?)
+    let good = if video { suffix == "mp4" } else { words.one_of(suffix, ["jpg", "jpeg", "png", "webp"]) }
+    fault.need(good, "invalid output extension")?
+}
+
+pub fn output.check_destination(out: Option<str>, count: u64, video: bool) needs { Sys } fails { Stop } {
+    output.check_copy(out, count, video)?
+    let .Some(path) = out else { return }
+    if video || output.is_directory(path) { return }
+    let names = output.image_targets(path)
+    for i in 1..names.len() {
+        output.absent(names[i], "possible output already exists, choose another name", "cannot check alternate output name")?
+    }
+}
+
+/// Fails unless `dest` already holds exactly the bytes of `source`.
+pub fn output.verify_copy(source: str, dest: str) needs { Sys } fails { Stop } {
+    let meta = host.lstat(dest)?
+    fault.need(meta.kind is .File && meta.len == host.stat(source)?.len, "output already exists")?
+    fault.need(media.digest(source)? == media.digest(dest)?, "output already exists")?
+}
+
+/// Copies `source` to `out`, a file or a directory, and returns the path it was saved at.
+pub fn output.publish(source: str, out: str, media_id: std.Uuid, ext: str) -> str needs { Sys } fails { Stop } {
+    output.prepare(out)?
+    let dest = if host.is_dir(out) { host.join(out, "${media_id.text()}.$ext") } else { out.clone() }
+    let suffix = words.lower(host.extension(dest) ?? "")
+    if suffix != ext && !(ext == "jpg" && suffix == "jpeg") {
+        let pictures = words.one_of(suffix, ["png", "jpg", "jpeg", "webp"]) && words.one_of(ext, ["png", "jpg", "webp"])
+        fault.need(pictures, "output format mismatch")?
+        dest = host.with_extension(dest, ext)
+    }
+    if (try host.lstat(dest)).is_ok() {
+        output.verify_copy(source, dest)?
+        return dest
+    }
+    let dir = host.parent(dest)
+    let temp = host.join(dir, ".${host.uuid()?.text()}.part")
+    let saved = try output.place(source, temp, dest)
+    let _ = (try host.remove(temp)).is_ok()
+    fault.pass(move saved)?
+    host.sync_dir(if dir.is_empty() { "." } else { dir })?
+    dest
+}
+
+priv fn output.place(source: str, temp: str, dest: str) needs { Sys } fails { Stop } {
+    if host.clone_copy(source, temp) {
+        let fd = host.open(temp, .WriteOnlyNoFollow)?
+        defer host.close(move fd)
+        host.sync(fd)?
+    } else { host.copy_new(source, temp)? }
+    fault.ctx(try host.hard_link(temp, dest), "cannot publish output, choose a new destination")?
+}
+
+pub fn output.delivery(saved: u64, count: u64) -> str { if saved == count { "complete" } else { "partial" } }

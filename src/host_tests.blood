@@ -1,0 +1,45 @@
+namespace bloodflow
+
+test "paths match Rust's std::path" {
+    assert host.extension("/a/b.tar.gz") == .Some("gz")
+    assert host.extension("/a/.hidden") == .None
+    assert host.extension("/a/b.") == .Some("")
+    assert host.with_extension("/a/b.png", "webp") == "/a/b.webp"
+    assert host.with_extension("b", "png") == "b.png"
+    assert host.parent("/a/b/") == "/a"
+    assert host.parent("/a") == "/"
+    assert host.file_name("/a/b/") == .Some("b")
+    assert host.stem("x/render.final.mp4") == "render.final"
+}
+
+test "private files, locks and publishing" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, host.RawFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodflow")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        host.make_dirs("$dir/p/q")?
+        assert host.is_private("$dir/p/q")?
+        host.write_new("$dir/a", "one")?
+        assert host.lstat("$dir/a")?.mode & 511 == 384
+        let again: Option<()> = try host.write_new("$dir/a", "two")
+        assert again.is_none()
+        let second = host.open_lock("$dir/lock")?
+        defer host.close(move second)
+        assert lock_blocks("$dir/lock", second)?
+        assert host.try_lock(second)?
+        host.write_over("$dir/b", "bee")?
+        let clash = match (try host.publish("$dir/b", "$dir/a")) { .Ok(_) => "", .Err(e) => e.full() }
+        assert clash == "File exists (os error 17)"
+        host.publish("$dir/b", "$dir/c")?
+        assert host.read_text("$dir/c")? == "bee"
+        assert !host.try_exists("$dir/b")?
+        host.remove_tree("$dir/p")?
+        assert !host.is_dir("$dir/p")
+    }
+}
+
+fn lock_blocks(path: str, other: std.os.Fd) -> bool needs { Sys } fails { Stop } {
+    let first = host.open_lock(path)?
+    defer host.close(move first)
+    host.try_lock(first)? && !host.try_lock(other)?
+}

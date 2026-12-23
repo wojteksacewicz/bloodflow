@@ -1,0 +1,16 @@
+namespace bloodflow
+
+@budget(max_heap_allocs: 0)
+priv fn words_zero_alloc_check(args: [str]) -> bool {
+    let a = words.like(args, "plan|check image|video")
+    let b = words.any(args, ["batch run|start|plan", "image|video|upload", "clip * run", "status .."])
+    let c = words.like(args, "plan *")
+    a && !b && c
+}
+
+test "command pattern matching allocates zero heap memory" {
+    let args: Vec<str> = ["plan", "image"]
+    assert words_zero_alloc_check(args)
+    assert words.like(["batch", "status", "abc"], "batch status ..")
+    assert !words.like(["plan"], "plan *")
+}

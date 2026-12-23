@@ -1,0 +1,333 @@
+namespace bloodflow
+
+pub fn assets.read(path: str, limit: u64, upload: bool) -> Vec<u8> needs { Sys } fails { Stop } {
+    if upload {
+        let s = fault.ctx(try host.stat(path),"missing upload")?
+        fault.need(s.kind is .File && s.len <= limit,"invalid upload size or type")?
+    }
+    let fd = host.open(path, if upload { .ReadNonBlock } else { .ReadNonBlockNoFollow })?
+    defer host.close(move fd)
+    let meta = fault.io(try std.sys.Fs.stat_fd(fd))?
+    fault.need(meta.kind is .File && meta.len <= limit, if upload { "upload exceeds 32 MiB" } else { "expected a regular file within the size limit" })?
+    let bytes = std.bytes.Bytes.with_capacity(meta.len + 1)
+    loop {
+        if fault.io(try std.sys.Fs.read_some(fd, mut bytes))? == 0 { break }
+        fault.need(bytes.len() <= limit, if upload { "upload exceeds 32 MiB" } else { "input too large" })?
+    }
+    bytes.into_vec()
+}
+
+priv fn assets.ext(raw: [u8]) -> str {
+    if raw.len() >= 8 && std.bytes.eq(raw[0..8], [137, 80, 78, 71, 13, 10, 26, 10]) { return "png" }
+    if raw.len() >= 3 && std.bytes.eq(raw[0..3], [255, 216, 255]) { return "jpg" }
+    if raw.len() >= 12 && std.bytes.eq(raw[0..4], b"RIFF") && std.bytes.eq(raw[8..12], b"WEBP") { return "webp" }
+    ""
+}
+
+pub fn assets.decode(raw: [u8], png: bool) -> (u64, u64) fails { Stop } {
+    let msg = if png { "invalid or oversized PNG" } else { "invalid image data" }
+    let kind = assets.ext(raw)
+    if png { fault.need(kind == "png", msg)? }
+    let caps = image.Caps { max_pixels: 67108864 }
+    if kind == "png" {
+        fault.need(raw.len() >= 33 && std.bytes.eq(raw[12..16], b"IHDR"), msg)?
+        let w = std.bytes.load_u32_be(raw, 16).to_u64()
+        let h = std.bytes.load_u32_be(raw, 20).to_u64()
+        fault.need(w > 0 && h > 0 && w <= 16384 && h <= 16384, msg)?
+        if raw[24] == 16 {
+            let channels: u64 = match raw[25] { 6 => 4, 2 => 3, 4 => 2, _ => 1 }
+            fault.need(w * h * channels <= 134217728, msg)?
+        }
+        let .Ok(img) = try image.png_decode(raw, caps, .Libpng) else { fail fault.stop(msg) }
+        return (img.w.to_u64(), img.h.to_u64())
+    }
+    let head = fault.some(image.probe(raw, caps), msg)?
+    fault.need(head.w <= 16384 && head.h <= 16384, msg)?
+    let .Ok(img) = try image.decode(raw, caps) else { fail fault.stop(msg) }
+    (img.w.to_u64(), img.h.to_u64())
+}
+
+priv struct UploadImage { name: str, bytes: Vec<u8>, digest: str }
+
+priv fn assets.image_file(path: str, expected: Option<str>) -> UploadImage needs { Sys } fails { Stop } {
+    let bytes = assets.read(path, 33554432, true)?
+    let ext = assets.ext(bytes)
+    fault.need(!ext.is_empty(),"expected a PNG, JPEG or WebP upload")?
+    let sha = std.crypto.Sha256.new()
+    sha.update(bytes)
+    let digest = std.enc.hex_32(sha.finish())
+    if expected is .Some(d) { fault.need(d == digest,"reference changed after validation")? }
+    else { let _ = assets.decode(bytes, false)? }
+    let stem = host.uuid()?.text().replace("-","")
+    UploadImage { name: "$stem.$ext", bytes, digest }
+}
+
+pub fn assets.validate_reference(path: str) -> str needs { Sys } fails { Stop } {
+    assets.image_file(path, .None)?.digest
+}
+
+pub fn assets.validate_upload_fields(input: J) needs { Sys } fails { Stop } {
+    let msg = "expected upload id, project and path"
+    fault.need(surfaces.fields(input, ["project","id","path"]) && input.is_text_at("path"), msg)?
+    let p = fault.some(input.id_at("project"), msg)?
+    let id = fault.some(input.id_at("id"), msg)?
+    fault.need(p != std.Uuid.nil() && id != std.Uuid.nil(),"upload requires project and job UUIDs")?
+    fault.need(!host.try_exists(host.join(host.home()?, id.text()))?,"duplicate job id, use status")?
+}
+
+pub fn assets.validate_upload(input: J) -> str needs { Sys } fails { Stop } {
+    assets.validate_upload_fields(input)?
+    assets.validate_reference(input.word("path"))?
+}
+
+priv fn assets.store(p: std.Uuid) -> str needs { Sys } fails { Stop } { host.join(host.home()?,"uploads/${p.text()}") }
+
+priv fn assets.caption(p: std.Uuid, id: std.Uuid) -> Option<str> needs { Sys } fails { Stop } {
+    let path = host.join(assets.store(p)?, id.text())
+    if !host.try_exists(path)? { return .None }
+    let name = host.read_text(path)?
+    let parts = name.split(".")
+    fault.need(parts.len() == 2 && parts[0].len() == 32 && json.parse_id(parts[0]).is_some() && words.one_of(parts[1], ["jpg","png","webp"]),"invalid upload record")?
+    .Some(name)
+}
+
+priv fn assets.upload_id(frames: Vec<J>, project: std.Uuid) -> Option<std.Uuid> fails { Stop } {
+    let frame: Option<J> = .None
+    for row in frames {
+        if row.is_at("1","maseQ") {
+            fault.need(frame.is_none(),"ambiguous upload reply")?
+            frame = .Some(row.clone())
+        }
+    }
+    let f = fault.some(move frame,"missing upload reply")?
+    fault.need(f.null_at("5"),"upload refused")?
+    let raw = fault.some(f.text_at("2"),"missing upload response")?
+    let .Ok(payload) = try json.parse(raw) else { fail fault.stop("invalid upload response") }
+    fault.need(payload.is_list(),"invalid upload data")?
+    fault.need(payload.len() > 0,"empty upload data")?
+    let items = if payload.copy_at("0").is_list() { move payload } else { json.list([payload]) }
+    let found: Option<std.Uuid> = .None
+    for item in items.items() {
+        if item.is_list() && item.id_at("1") is .Some(owner) {
+            fault.need(owner == project,"upload project mismatch")?
+            let m = fault.some(item.id_at("0"),"missing upload media id")?
+            fault.need(m != std.Uuid.nil() && m != project,"invalid upload media id")?
+            fault.need(found.is_none(),"ambiguous upload reply")?
+            found = .Some(m)
+        }
+    }
+    found
+}
+
+priv fn assets.tiles(mut b: Browser, p: std.Uuid, name: str) -> J needs { Sys } fails { Stop } {
+    b.action("uploaded", json.of([("project", json.id(p)), ("name", json.s(name))]))?
+}
+
+priv fn assets.receive(mut b: Browser, p: std.Uuid, name: str) -> std.Uuid needs { Sys } fails { Stop } {
+    let start = host.now()
+    let verify = false
+    while host.since_ms(start) < 60000 {
+        b.await_reply(300)?
+        let grid = try assets.tiles(mut b, p, name)
+        let found: Option<Result<Option<std.Uuid>, Stop>> = .None
+        while (try b.responses.pop()) is .Ok(r) {
+            fault.need(r.status != 403,"security challenge, check Flow before trying again")?
+            let text = surfaces.body(mut b, r.id, true)?
+            let upload = r.rpc == .Some("maseQ")
+            if !upload && !text.contains("PUBLIC_ERROR_UNUSUAL_ACTIVITY") { continue }
+            let issue: J = .Null
+            let parsed = try diagnostics.inspect(text, r.status, r.rpc, InspectOptions {}, mut issue)
+            if parsed is .Err(e) && security_stop(e.head()) { fail e.clone() }
+            if upload {
+                if found.is_some() || verify { found = .Some(.Err(fault.stop("ambiguous upload response"))) }
+                else {
+                    let result: Result<Option<std.Uuid>, Stop> = match move parsed {
+                        .Err(e) => .Err(e),
+                        .Ok(rows) => try assets.upload_id(rows, p),
+                    }
+                    found = .Some(result)
+                }
+            }
+        }
+        let tiles = fault.pass(move grid)?
+        if move found is .Some(result) {
+            if fault.pass(move result)? is .Some(id) { return id }
+            verify = true
+        }
+        if verify {
+            let ids = tiles.copy_at("ids")
+            fault.need(ids.is_list(),"missing upload grid")?
+            if ids.len() == 0 { continue }
+            fault.need(ids.len() == 1,"ambiguous uploaded filename")?
+            let id = fault.some(ids.id_at("0"),"invalid upload tile")?
+            fault.need(id != std.Uuid.nil() && id != p,"invalid uploaded media id")?
+            return id
+        }
+    }
+    fail fault.stop("upload not confirmed, inspect the project before another upload")
+}
+
+priv fn assets.chooser(mut b: Browser, p: std.Uuid) -> u64 needs { Sys } fails { Stop } {
+    let _ = b.call("Page.enable", json.obj())?
+    let _ = b.call("Page.setInterceptFileChooserDialog", json.of([("enabled", json.b(true))]))?
+    b.chooser = .None
+    let _ = b.action("upload", json.of([("project", json.id(p))]))?
+    b.await_chooser()?
+    fault.some(std.mem.replace(mut b.chooser, .None),"upload chooser unavailable")?
+}
+
+priv fn UploadImage.transfer(img: UploadImage, mut b: Browser, p: std.Uuid, path: str, node: u64, cache: str) -> std.Uuid needs { Sys } fails { Stop } {
+    surfaces.network(mut b, true)?
+    b.begin_capture()
+    let _ = b.action("grid", json.of([("project", json.id(p))]))?
+    let _ = b.call("DOM.setFileInputFiles", json.of([("files", json.list([json.s(path)])), ("backendNodeId", json.n(node))]))?
+    let id = assets.receive(mut b, p, img.name)?
+    let _ = b.call("Network.disable", json.obj())?
+    let folder = assets.store(p)?
+    host.make_dirs(folder)?
+    host.write_new(host.join(folder, id.text()), img.name)?
+    if (try host.make_dirs(cache)).is_ok() { let _ = (try flow.save(cache, json.id(id))).is_ok() }
+    id
+}
+
+priv fn UploadImage.send(img: UploadImage, mut b: Browser, dir: str, p: std.Uuid) -> std.Uuid needs { Sys } fails { Stop } {
+    let cache = host.join(assets.store(p)?,"by-content/${img.digest}")
+    let cached: Option<J> = try host.read_json(host.join(cache,"status.json"))
+    if cached is .Some(v) && v.text() is .Some(t) && json.parse_id(t) is .Some(id) && assets.caption(p, id)? is .Some(name) {
+        if assets.tiles(mut b, p, name)?.copy_at("ids") == json.list([json.id(id)]) { return id }
+    }
+    let node = assets.chooser(mut b, p)?
+    let path = host.join(dir, img.name)
+    let fd = host.open_new(path)?
+    let written = try host.write_all(fd, img.bytes)
+    host.close(move fd)
+    let result: Result<std.Uuid, Stop> = match move written {
+        .Err(e) => .Err(e),
+        .Ok(_) => try img.transfer(mut b, p, path, node, cache),
+    }
+    let cleanup = try host.remove(path)
+    let id = fault.pass(move result)?
+    fault.pass(move cleanup)?
+    id
+}
+
+pub fn assets.upload(mut b: Browser, input: J, digest: str) -> J needs { Sys } fails { Stop } {
+    assets.validate_upload_fields(input)?
+    let p = dispatch.field_id(input,"project")?
+    let id = dispatch.field_id(input,"id")?
+    fault.need(b.project == .Some(p),"wrong project")?
+    let img = assets.image_file(input.word("path"), .Some(digest.clone()))?
+    let dir = batch.reserve_dir(id, .None)?
+    let report = json.of([("state", json.s("upload_uncertain")), ("project", json.id(p)), ("id", json.id(id)), ("submitted", json.b(false)), ("retry", json.b(false))])
+    flow.save(dir, report)?
+    match (try img.send(mut b, dir, p)) {
+        .Ok(m) => {
+            report.set("state", json.s("uploaded"))
+            report.set("media_id", json.id(m))
+        },
+        .Err(e) => {
+            report.set("detail", json.s(e.full()))
+            report.set("next", json.s("inspect_project"))
+            flow.save_result(dir, mut report)
+            fail fault.report(report)
+        },
+    }
+    flow.save_result(dir, mut report)
+    report
+}
+
+priv fn assets.picker(mut b: Browser, op: str, data: J) -> J needs { Sys } fails { Stop } {
+    surfaces.script(mut b, scripts.picker_js(), op, data, false,"Flow attachment stopped")?
+}
+
+priv fn assets.type_query(mut b: Browser, query: str) needs { Sys } fails { Stop } {
+    fault.need(!words.has_control(query) && query.len() <= 1024,"unsupported asset query")?
+    for c in query.chars() {
+        let key = std.text.from_scalar(c)
+        let _ = b.call("Input.dispatchKeyEvent", json.of([("type", json.s("keyDown")), ("key", json.s(key)), ("text", json.s(key))]))?
+        let _ = b.call("Input.dispatchKeyEvent", json.of([("type", json.s("keyUp")), ("key", json.s(key))]))?
+    }
+}
+
+priv enum Attachment { Local(str, str), Saved(std.Uuid), Character(str) }
+
+pub fn assets.attach(mut b: Browser, job: Job, dir: str) -> J needs { Sys } fails { Stop } {
+    fault.need(job.frames.len()+job.refs.len() == job.digests.len(),"missing reference validation")?
+    let frame = !job.frames.is_empty() || !job.frame_ids.is_empty()
+    let items: Vec<Attachment> = []
+    for path in job.frames { let digest = job.digests[items.len()].clone(); items.push(.Local(path.clone(), digest)) }
+    for path in job.refs { let digest = job.digests[items.len()].clone(); items.push(.Local(path.clone(), digest)) }
+    for id in job.frame_ids { items.push(.Saved(id)) }
+    for id in job.ref_ids { items.push(.Saved(id)) }
+    for name in job.characters { items.push(.Character(name.trim())) }
+    let data = json.of([("project", json.id(job.project)), ("frame", json.b(frame)), ("previous", json.list([]))])
+    for item in items {
+        fault.need(b.project == .Some(job.project),"wrong project")?
+        let target = match item {
+            .Character(name) => json.of([("character", json.s(name))]),
+            .Saved(id) => assets.saved(job.project, id)?,
+            .Local(path, digest) => {
+                let img = assets.image_file(path, .Some(digest.clone()))?
+                assets.saved(job.project, img.send(mut b, dir, job.project)?)?
+            },
+        }
+        data.set("target", target)
+        let ready = assets.picker(mut b,"open", data)?
+        if data.is_text_at("target.character") { assets.type_query(mut b,"@")? }
+        let choice = assets.picker(mut b,"search", ready)?
+        let query = choice.word("query")
+        if !query.is_empty() {
+            if frame { let _ = b.call("Input.insertText", json.of([("text", json.s(query))]))? }
+            else { assets.type_query(mut b, query)? }
+        }
+        let previous = assets.picker(mut b,"commit", choice)?
+        fault.need(previous.is_list(),"attachment readback unavailable")?
+        data.set("previous", previous)
+    }
+    let _ = data.remove("target")
+    data
+}
+
+priv fn assets.saved(p: std.Uuid, id: std.Uuid) -> J needs { Sys } fails { Stop } {
+    json.of([("media", json.id(id)), ("caption", json.opt(assets.caption(p, id)?))])
+}
+
+pub fn assets.verify(mut b: Browser, bound: J) needs { Sys } fails { Stop } {
+    if bound.copy_at("previous") != json.list([]) { let _ = assets.picker(mut b,"verify", bound)? }
+}
+
+test "upload and reference validation bind the original bytes to the same SHA-256" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, host.RawFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodflow")?
+        defer tmp.close()?
+        let path = host.join(tmp.path(),"sample.jpg")
+        let bytes = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGklEQVR4nGNgYNjCwM6whYWBgXULCzvrFg4AGOcC+SbranYAAAAASUVORK5CYII=", .Standard)?
+        host.write_new(path, bytes)?
+        let input = json.of([("project", json.id(host.uuid()?)), ("id", json.id(host.uuid()?)), ("path", json.s(path))])
+        let digest = assets.validate_upload(input)?
+        assert digest == "e7cf8af10d8d5205193148e99c189d00d83989a55fa84b7a87a6095a0522c2f8"
+        assert assets.validate_reference(path)? == digest
+        assert assets.image_file(path, .Some(digest.clone()))?.name.ends_with(".png")
+        host.write_over(path, bytes[0..24])?
+        assert (try assets.image_file(path, .Some(digest))).is_err()
+        assert (try assets.validate_upload(input)).is_err()
+    }
+}
+
+test "upload records identify one media item in the requested project" {
+    let p = app.uuid("11111111-1111-4111-8111-111111111111")?
+    let m = app.uuid("22222222-2222-4222-8222-222222222222")?
+    let item = json.list([json.id(m), json.id(p)])
+    let meta = json.list([json.s("metadata")])
+    let valid = json.list([json.s("wrb.fr"), json.s("maseQ"), json.s(json.list([item.clone(), meta.clone()]).show())])
+    let issue: J = .Null
+    let frames = diagnostics.inspect(json.list([valid.clone()]).show(), 200, .Some("maseQ"), InspectOptions {}, mut issue)?
+    assert assets.upload_id(frames, p)? == .Some(m)
+    assert (try assets.upload_id(frames, m)).is_err()
+    assert (try assets.upload_id([valid.clone(), valid], p)).is_err()
+    for data in [json.list([item.clone(), item]), json.list([json.id(p), json.id(p)]), json.list([])] {
+        let frame = json.list([json.s("wrb.fr"), json.s("maseQ"), json.s(data.show())])
+        assert (try assets.upload_id([frame], p)).is_err()
+    }
+    assert assets.upload_id([json.list([json.s("wrb.fr"), json.s("maseQ"), json.s(meta.show())])], p)?.is_none()
+}

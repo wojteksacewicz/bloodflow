@@ -1,0 +1,100 @@
+/// The project a job runs in when it names none.
+namespace bloodflow
+
+priv fn project.dir() -> str needs { Sys } fails { Stop } {
+    let dir = host.join(host.home()?, "last-project")
+    host.make_dirs(dir)?
+    dir
+}
+
+pub fn project.previous() -> Option<std.Uuid> needs { Sys } fails { Stop } {
+    let root = host.home()?
+    let saved = host.join(root, "last-project/status.json")
+    if host.try_exists(saved)? {
+        let v = host.read_json(saved)?
+        if v.has("project") { return .Some(fault.some(v.id_at("project"), "invalid saved project")?) }
+        let id = fault.some(v.id_at("creating"), "invalid saved project")?
+        let report: Option<J> = try batch.job_status(id, false)
+        let found: Option<std.Uuid> = match report { .Some(r) => r.id_at("project"), .None => .None }
+        return .Some(fault.some(found, "project creation uncertain, inspect projects and specify project (job ${id.text()})")?)
+    }
+    let latest: Option<std.Uuid> = .None
+    let newest: i64 = std.i64.MIN
+    for entry in host.list(root)? {
+        if json.parse_id(entry.name).is_none() || !(entry.kind is .Dir) { continue }
+        let path = host.join(root, "${entry.name}/status.json")
+        if !host.try_exists(path)? { continue }
+        let meta = host.lstat(path)?
+        if !(meta.kind is .File) || meta.len > 1048576 || (latest.is_some() && meta.modified.ns <= newest) { continue }
+        let report: Option<J> = try host.read_json(path)
+        let .Some(r) = report else { continue }
+        if !words.one_of(r.word("state"), ["complete", "project_created", "project_named"]) { continue }
+        if r.id_at("project") is .Some(id) && id != std.Uuid.nil() {
+            latest = .Some(id)
+            newest = meta.modified.ns
+        }
+    }
+    latest
+}
+
+pub fn project.remember(id: std.Uuid) needs { Sys } fails { Stop } {
+    fault.need(id != std.Uuid.nil(), "invalid project")?
+    flow.save(project.dir()?, json.of([("project", json.id(id))]))?
+}
+
+@derive(Copy) pub struct OpenPolicy { submit: bool = false, bound: bool = false }
+
+/// Opens the batch's or the last used project, creating one only for an unbound submission.
+pub fn project.open(mode: Mode, policy: OpenPolicy, batch_id: Option<std.Uuid>) -> Browser needs { Sys } fails { Stop } {
+    let submit = policy.submit
+    let bound = policy.bound
+    let nil = std.Uuid.nil()
+    let known: Option<std.Uuid> = match batch_id { .Some(id) => batch.default_project(id)?, .None => project.previous()? }
+    if known is .Some(id) {
+        fault.need(id != nil, "invalid saved project")?
+        match (try Browser.open(.Some(id), mode)) {
+            .Ok(b) => return b,
+            .Err(e) => {
+                if !(e.kind is .NoProject) { fail e }
+                if batch_id is .Some(owner) {
+                    if !(submit && !bound && batch.is_automatic_single(owner)?) { fail e }
+                    batch.bind_project(owner, id, nil)?
+                }
+            },
+        }
+    } else if batch_id is .Some(owner) && submit && !bound {
+        if batch.is_automatic_single(owner)? {
+            if project.previous()? is .Some(id) {
+                fault.need(id != nil, "invalid saved project")?
+                match (try Browser.open(.Some(id), mode)) {
+                    .Ok(b) => {
+                        batch.bind_project(owner, nil, id)?
+                        return b
+                    },
+                    .Err(e) => if !(e.kind is .NoProject) { fail e },
+                }
+            }
+        }
+    }
+    fault.need(submit && !bound, "no previous project, specify an existing project")?
+    let b = Browser.open(.None, mode)?
+    let made = try project.create(mut b, batch_id)
+    if move made is .Err(e) {
+        b.close()
+        fail e
+    }
+    b
+}
+
+priv fn project.create(mut b: Browser, batch_id: Option<std.Uuid>) needs { Sys } fails { Stop } {
+    let id = discovery.create_default(mut b, host.uuid()?, project.dir()?)?
+    if batch_id is .Some(owner) { batch.bind_project(owner, std.Uuid.nil(), id)? }
+    project.remember(id)?
+    let url = "https://flow.google.com/project/${id.text()}"
+    if b.eval("location.href")? != json.s(url) {
+        let reply = b.call("Page.navigate", json.of([("url", json.s(url))]))?
+        fault.need(reply.null_at("errorText"), "could not open created project")?
+    }
+    b.project = .Some(id)
+    b.ready("https://flow.google.com")?
+}

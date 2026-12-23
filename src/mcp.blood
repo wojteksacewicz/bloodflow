@@ -1,0 +1,270 @@
+/// The MCP server: twenty tools over line-delimited JSON-RPC, each mapped onto a CLI command.
+namespace bloodflow
+
+const mcp.JOB: str = "project id prompt model aspect resolution thinking count duration max_credits refs frames ref_ids frame_ids characters out out_file out_dir"
+
+priv struct Tool { name: str, about: str, fields: str, required: str }
+
+priv const mcp.TOOLS: [Tool; 20] = [
+    Tool { name: "capabilities", about: "Read models, limits and supported commands.", fields: "", required: "" },
+    Tool { name: "doctor", about: "Check setup and guide the owner through next. For login, offer bloodflow login in a terminal. Set live to verify Flow, add project to inspect controls.", fields: "live project", required: "" },
+    Tool { name: "projects", about: "Read visible project IDs.", fields: "", required: "" },
+    Tool { name: "project_create", about: "Create and name a project once.", fields: "id name", required: "name" },
+    Tool { name: "credits", about: "Read the Flow credit balance.", fields: "", required: "" },
+    Tool { name: "models", about: "Read model names from the project menu.", fields: "mode project", required: "mode project" },
+    Tool { name: "options", about: "Read settings for a model. Set references for video ingredients.", fields: "mode project model references", required: "mode project" },
+    Tool { name: "plan", about: "Validate a job offline.", fields: "mode", required: "mode prompt" },
+    Tool { name: "check", about: "Apply settings and read a quote without attaching files or submitting.", fields: "mode", required: "mode prompt" },
+    Tool { name: "image", about: "Submit once, only at zero credits. Use status after a lost reply.", fields: "", required: "prompt" },
+    Tool { name: "video", about: "Submit once within the owner's video budget.", fields: "", required: "prompt" },
+    Tool { name: "status", about: "Read a saved job or the latest generation. With progress=true skip file verification and omit paths.", fields: "id progress", required: "" },
+    Tool { name: "upload", about: "Upload a local image to the selected project.", fields: "project id path", required: "project path" },
+    Tool { name: "library", about: "List locally recorded media IDs.", fields: "project", required: "" },
+    Tool { name: "download", about: "Retrieve media by project and ID. Supply mode and aspect for uncatalogued IDs.", fields: "project media_id mode aspect out out_file out_dir", required: "media_id" },
+    Tool { name: "recover", about: "Retrieve known results without resubmitting a job.", fields: "project id out out_file out_dir repair", required: "id" },
+    Tool { name: "upscale", about: "Plan, inspect available exports or run a single size. Plan and run require resolution.", fields: "action mode project media_id id resolution max_credits out out_file out_dir allow_unpriced", required: "action mode project media_id" },
+    Tool { name: "batch", about: "Plan jobs with a total credit cap. Use start for background work. Run blocks this connection. Status, cancel and accept-partial take only id.", fields: "action id max_credits per_video_credits jobs", required: "action" },
+    Tool { name: "clip", about: "Plan, check or submit one video edit or extension.", fields: "action phase project media_id prompt duration id max_credits", required: "action phase project media_id prompt" },
+    Tool { name: "design", about: "Local PNG layers to SVG, or embedded PNGs from SVG. No generation.", fields: "action source layers out", required: "action out" },
+]
+
+priv fn mcp.typed(kind: str) -> J { json.of([("type", json.s(kind))]) }
+
+priv fn mcp.choice(options: [str]) -> J {
+    json.of([("enum", json.strs(options)), ("type", json.s("string"))])
+}
+
+priv fn mcp.schema(key: str, name: str) -> J {
+    match key {
+        "mode" => mcp.choice(["image", "video"]),
+        "id" | "project" | "media_id" => json.of([("format", json.s("uuid")), ("type", json.s("string"))]),
+        "max_credits" | "per_video_credits" | "duration" | "count" => json.of([("minimum", json.n(0)), ("type", json.s("integer"))]),
+        "allow_unpriced" => json.of([("description", json.s("Only with owner approval for an included export lacking a quote. Never for 4K video.")), ("type", json.s("boolean"))]),
+        "repair" | "wait" | "live" | "references" | "progress" => mcp.typed("boolean"),
+        "refs" | "frames" | "characters" | "layers" => json.of([("items", mcp.typed("string")), ("type", json.s("array"))]),
+        "ref_ids" | "frame_ids" => json.of([("items", mcp.schema("id", name)), ("type", json.s("array"))]),
+        "jobs" => json.of([("items", mcp.object("row", "mode", "mode prompt")), ("minItems", json.n(1)), ("type", json.s("array"))]),
+        "action" => match name {
+            "upscale" => mcp.choice(["plan", "options", "run"]),
+            "clip" => mcp.choice(["edit", "extend"]),
+            "design" => mcp.choice(["svg", "layers"]),
+            _ => mcp.choice(["plan", "run", "start", "status", "cancel", "accept-partial"]),
+        },
+        "phase" => mcp.choice(["plan", "check", "run"]),
+        _ => mcp.typed("string"),
+    }
+}
+
+priv fn mcp.object(name: str, fields: str, required: str) -> J {
+    let props = json.obj()
+    for key in std.text.split_views(fields, " ") {
+        if !key.is_empty() { props.set(key.to_owned(), mcp.schema(key, name)) }
+    }
+    let submits = words.one_of(name, ["plan", "check", "image", "video"])
+    if submits || name == "row" {
+        for key in std.text.split_views(mcp.JOB, " ") {
+            if !key.is_empty() { props.set(key.to_owned(), mcp.schema(key, name)) }
+        }
+    }
+    if submits { props.set("wait", mcp.schema("wait", name)) }
+    let req: Vec<J> = []
+    for key in std.text.split_views(required, " ") {
+        if !key.is_empty() { req.push(json.s(key.to_owned())) }
+    }
+    json.of([
+        ("additionalProperties", json.b(false)), ("properties", props),
+        ("required", json.list(req)), ("type", json.s("object")),
+    ])
+}
+
+pub fn mcp.help(kind: str, action: str) -> J needs { Sys } {
+    let video = kind == "video"
+    let shape = mcp.object(kind, "", "prompt")
+    let fields: Vec<J> = []
+    if shape.get("properties") is .Some(props) {
+        for k in props.keys() {
+            let shown = match k {
+                "thinking" => !video,
+                "duration" | "frames" | "frame_ids" | "max_credits" => video,
+                _ => true,
+            }
+            if shown { fields.push(json.s(k)) }
+        }
+    }
+    let command = if action == "plan" || action == "check" { "$action $kind" } else { "$kind [--no-wait]" }
+    let example = json.of([("out_dir", json.s("renders")), ("prompt", json.s("Dawn"))])
+    let options = caps(.Headless).copy_at(kind)
+    if video {
+        example.set("max_credits", json.n(1))
+        let _ = options.remove("max_credits")
+        options.set("budget", json.s("approved max_credits or BLOODFLOW_VIDEO_BUDGET"))
+    }
+    options.set("count", json.list([json.n(1), json.n(2), json.n(3), json.n(4)]))
+    options.set("scope", json.s(match action {
+        "plan" => "offline only, verify availability in Flow",
+        "check" => "live settings and quote, no attachments or submission",
+        _ => "submits once",
+    }))
+    json.of([
+        ("example", example), ("fields", json.list(fields)), ("options", options),
+        ("required", json.strs(["prompt"])), ("usage", json.s("bloodflow $command PROMPT or JSON on stdin")),
+    ])
+}
+
+priv fn mcp.listing() -> J {
+    let out = Vec.with_capacity<J>(mcp.TOOLS.len())
+    for t in mcp.TOOLS {
+        out.push(json.of([
+            ("description", json.s(t.about)), ("inputSchema", mcp.object(t.name, t.fields, t.required)),
+            ("name", json.s(t.name)),
+        ]))
+    }
+    json.of([("tools", json.list(out))])
+}
+
+priv fn mcp.take(mut input: J, key: str) -> str fails { Stop } {
+    match input.remove(key) {
+        .Some(.Str { v }) => v,
+        _ => fail fault.stop("expected $key"),
+    }
+}
+
+priv fn mcp.flag(mut input: J, key: str) -> bool fails { Stop } {
+    match input.remove(key) {
+        .Some(v) => fault.some(v.boolean(), "expected boolean $key")?,
+        .None => false,
+    }
+}
+
+priv fn mcp.call(tool: Tool, move raw: J) -> J needs { Sys } fails { Stop } {
+    let input: J = if raw.is_null() { json.obj() } else { raw }
+    fault.need(input.is_obj(), "expected arguments")?
+    let name = tool.name
+    let shape = mcp.object(name, tool.fields, tool.required)
+    let .Some(props) = shape.get("properties") else { fail fault.stop("unknown argument") }
+    for key in input.keys() {
+        let .Some(field) = props.get(key) else { fail fault.stop("unknown argument") }
+        if field.get("enum") is .Some(.List { items }) {
+            let .Some(val) = input.get(key) else { fail fault.stop("invalid $key") }
+            fault.need(items.contains(val.to_owned()), "invalid $key")?
+        }
+    }
+    for key in std.text.split_views(tool.required, " ") {
+        if !key.is_empty() { fault.need(input.has(key), "missing $key")? }
+    }
+    let argv: Vec<str> = if name == "project_create" { ["project", "create"] } else { [name.clone()] }
+    match name {
+        "models" | "options" => {
+            argv.push(mcp.take(mut input, "mode")?)
+            argv.push(mcp.take(mut input, "project")?)
+        },
+        "plan" | "check" => argv.push(mcp.take(mut input, "mode")?),
+        "status" => {
+            if mcp.flag(mut input, "progress")? { argv.push("--progress") }
+            if input.has("id") { argv.push(mcp.take(mut input, "id")?) }
+        },
+        "doctor" => {
+            if mcp.flag(mut input, "live")? {
+                argv.push("live")
+                if input.has("project") {
+                    argv.push("--deep")
+                    argv.push(mcp.take(mut input, "project")?)
+                }
+            } else { fault.need(!input.has("project"), "project requires live=true")? }
+        },
+        "batch" | "design" | "upscale" | "clip" => {
+            argv.push(mcp.take(mut input, "action")?)
+            if name == "clip" { argv.push(mcp.take(mut input, "phase")?) }
+            if name == "batch" && words.one_of(argv[1], ["status", "cancel", "accept-partial"]) {
+                argv.push(mcp.take(mut input, "id")?)
+                fault.need(input.len() == 0, "only batch ID expected")?
+            }
+        },
+        _ => (),
+    }
+    app.run(argv, input)?
+}
+
+priv fn mcp.error(id: J, code: i64, message: str) -> J {
+    json.of([
+        ("error", json.of([("code", json.int(code)), ("message", json.s(message))])),
+        ("id", id.clone()), ("jsonrpc", json.s("2.0")),
+    ])
+}
+
+priv fn mcp.reply(msg: J) -> Option<J> needs { Sys } {
+    let .Some(id) = msg.get("id") else { return .None }
+    let method: str = msg.word("method")
+    let result = match method {
+        "initialize" => json.of([
+            ("capabilities", json.of([("tools", json.obj())])),
+            ("protocolVersion", json.s("2025-06-18")),
+            ("serverInfo", json.of([("name", json.s("bloodflow")), ("version", json.s(VERSION))])),
+        ]),
+        "ping" => json.obj(),
+        "tools/list" => mcp.listing(),
+        "tools/call" => {
+            let name: str = msg.word("params.name")
+            let found: Option<u64> = .None
+            for i in 0..mcp.TOOLS.len() { if mcp.TOOLS[i].name == name { found = .Some(i); break } }
+            let .Some(idx) = found else { return .Some(mcp.error(id, -32602, "Unknown tool")) }
+            let outcome = try mcp.call(mcp.TOOLS[idx], msg.copy_at("params.arguments"))
+            let reads = name == "status" || (name == "batch" && msg.is_at("params.arguments.action", "status"))
+            let bad = match outcome {
+                .Ok(v) => v.true_at("status_write_failed") || (!reads && v.is_at("state", "partial")),
+                .Err(_) => true,
+            }
+            json.of([
+                ("content", json.list([json.of([("text", json.s(app.response(move outcome).show())), ("type", json.s("text"))])])),
+                ("isError", json.b(bad)),
+            ])
+        },
+        _ => return .Some(mcp.error(id, -32601, "Method not found")),
+    }
+    .Some(json.of([("id", id.to_owned()), ("jsonrpc", json.s("2.0")), ("result", result)]))
+}
+
+const mcp.MAX: u64 = 8392704
+
+/// Reads one line into `line`. Answers `false` at end of input, and drops the rest of a line that
+/// is longer than the limit.
+priv fn mcp.read_line(mut pending: std.bytes.Bytes, mut line: std.bytes.Bytes) -> bool needs { Sys } fails { std.sys.IoError } {
+    line.clear()
+    let seen: u64 = 0
+    loop {
+        let len = pending.len()
+        let end = std.bytes.find_byte(pending, seen, len, '\n')
+        if end < len || len > mcp.MAX {
+            let stop = if end < len { end + 1 } else { len }
+            line.push_bytes(pending.view_of()[0..stop])
+            pending.consume(stop)
+            return true
+        }
+        seen = len
+        if std.sys.Stdio.read_in(mut pending)? == 0 {
+            if pending.is_empty() { return false }
+            line.push_bytes(pending)
+            pending.clear()
+            return true
+        }
+    }
+}
+
+pub fn mcp.serve() needs { Sys } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    while mcp.read_line(mut pending, mut line)? {
+        if line.len() > mcp.MAX {
+            while line.view_of()[line.len() - 1] != '\n' {
+                if !mcp.read_line(mut pending, mut line)? { break }
+            }
+            app.print(mcp.error(.Null, -32600, "Request too large"))?
+            continue
+        }
+        let msg: Option<J> = try json.parse_unique(line)
+        match msg {
+            .Some(v) => if mcp.reply(v) is .Some(out) { app.print(out)? },
+            .None => app.print(mcp.error(.Null, -32700, "Parse error"))?,
+        }
+    }
+}

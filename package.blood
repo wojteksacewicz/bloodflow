@@ -1,0 +1,10 @@
+Package {
+    name: "bloodflow"
+    version: "0.1.0"
+    entry: "bloodflow.main"
+    ffi: Ffi { symbols: ["renamex_np", "clonefile", "renameat2", "access"] }
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+    ]
+}

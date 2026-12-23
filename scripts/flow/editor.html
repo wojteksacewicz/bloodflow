@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>Flow</title>
+<style>[hidden]{display:none!important}.ProseMirror{width:360px;min-height:60px;border:1px solid}.cdk-overlay-pane{position:fixed;left:520px;top:40px;background:#fff;border:1px solid;padding:8px}</style>
+<flow-scene-timeline><button class="add-clip-button" onclick="$('menu').hidden=false">Add clip</button></flow-scene-timeline>
+<div id="menu" class="cdk-overlay-pane" hidden><button role="menuitem" onclick="$('menu').hidden=true;extend=true;draw()"><mat-icon>keyboard_double_arrow_right</mat-icon>Extend</button></div>
+<div id="models" class="cdk-overlay-pane" hidden><button role="menuitem" onclick="$('models').hidden=true;model='Omni 1.2 Flash';draw()">Omni 1.2 Flash</button></div>
+<flow-edit-video-prompt-box><button id="model" onclick="$('models').hidden=false"></button><div class="ProseMirror" contenteditable="true"></div>
+<button class="settings-trigger-button" onclick="$('pane').hidden=!$('pane').hidden">Settings</button><flow-credit-cost-label id="cost">12 credits</flow-credit-cost-label>
+<flow-generate-icon-button><button id="go"><mat-icon>arrow_forward</mat-icon></button></flow-generate-icon-button></flow-edit-video-prompt-box>
+<div id="pane" class="cdk-overlay-pane" hidden><flow-prompt-box-settings><flow-duration-slider><input type="range" min="3" max="10" step="1" value="8" oninput="secs.textContent=this.value+' s'"><span id="secs">8 s</span></flow-duration-slider><flow-credit-cost-label>20 credits</flow-credit-cost-label></flow-prompt-box-settings></div>
+<script src="/shared.js"></script>
+<script>
+const [,,project,,media]=location.pathname.split('/')
+let extend=false,model='Veo 4'
+const draw=()=>{$('model').innerHTML=model+'<mat-icon>arrow_drop_down</mat-icon>';$('cost').hidden=extend}
+draw()
+addEventListener('keydown',e=>{if(e.key==='Escape')$('pane').hidden=true})
+let workflow
+rpc([['Zzl0ze',[project,media]]]).then(text=>{workflow=payload(text)[1]?.[0]?.[3][4]})
+rpc([['as29s',[project,media]]])
+$('go').onclick=async()=>{
+  const prompt=document.querySelector('.ProseMirror').innerText.trim(),seconds=document.querySelector('input[type=range]').value
+  const wanted=prompt==='wrong target'?media:workflow
+  const entry=[[null,wanted],null,extend?`macaron_cookie_extend_${seconds}s`:'macaron_cookie_edit',2]
+  const calls=[[extend?'fZytfe':'jIps6',[[entry],[null,null,null,null,null,project],prompt]]]
+  if(extend)calls.push(['rqZuUc',['projects/'+project,[media]]])
+  await rpc(calls)
+  setTimeout(()=>rpc([['jwpduf',[project,prompt]]]),300)
+}
+</script>

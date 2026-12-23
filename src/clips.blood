@@ -1,0 +1,134 @@
+namespace bloodflow
+
+priv fn clips.validated(action: str, v: J) -> Guard fails { Stop } {
+    let msg = "invalid clip fields"
+    let (p, m) = surfaces.target(v, msg)?
+    fault.need(surfaces.fields(v, ["project","media_id","id","prompt","duration","max_credits"]) && v.is_text_at("prompt") &&
+        (v.null_at("duration") || (v.uint_at("duration") ?? 256) <= 255), msg)?
+    let nil = std.Uuid.nil()
+    fault.need(p != nil && m != nil && p != m && v.id_at("id") != .Some(nil),"invalid project, clip or job ID")?
+    let prompt = v.word("prompt")
+    fault.need(!prompt.trim().is_empty() && prompt.len() <= 32000,"invalid clip prompt")?
+    let g = Guard { project: p, media: m }
+    if action == "edit" { fault.need(v.null_at("duration"),"clip edit keeps source duration")? }
+    else if action == "extend" {
+        let d = v.uint_at("duration") ?? 4
+        fault.need(d >= 3 && d <= 10,"extend requires 3 to 10 seconds")?
+        g.duration = .Some(d)
+    } else { fail fault.stop("unknown clip action") }
+    g
+}
+
+pub fn clips.plan(action: str, input: J) -> J needs { Sys } fails { Stop } {
+    let g = clips.validated(action, input)?
+    if input.id_at("id") is .Some(id) { batch.available(id, .None)? }
+    let plan = json.of([("action", json.s(action)), ("model", json.s(if action == "edit" { "Omni 1.2 Flash" } else { "Omni Extend" })),
+        ("project", json.id(g.project)), ("media_id", json.id(g.media)), ("duration", match g.duration { .Some(d) => json.n(d), .None => .Null }),
+        ("max_credits", json.n(input.uint_at("max_credits") ?? 0)), ("submitted", json.b(false))])
+    surfaces.requirements(mut plan, request.missing(true), true)
+    plan
+}
+
+priv fn clips.editor(mut b: Browser, step: str, data: J) -> J needs { Sys } fails { Stop } {
+    surfaces.script(mut b, scripts.editor_js(), step, data, true,"clip editor")?
+}
+
+priv fn clips.submit(mut b: Browser, point: J, id: std.Uuid, dir: str, g: Guard, mut report: J, mut diag: J) needs { Sys } fails { Stop } {
+    b.check_before_submit(true)?
+    b.click_box(point)?
+    diag.set("phase", json.s("result"))
+    let start = host.now()
+    let state = ClipProgress {}
+    while host.since_ms(start) < 600000 {
+        b.await_reply(1000)?
+        let released: Option<str> = match b.guard { .Some(gate) => gate.released.clone(), .None => .None }
+        fault.need(released.is_some() || host.since_ms(start) <= 15000,"no matching clip submission observed, review Flow")?
+        fault.need(!b.has_visible_challenge()?,"security challenge")?
+        let (_, frames) = clips.inspect(mut b, state.asset.is_some(), mut diag, .None)?
+        if frames.is_empty() { continue }
+        let guard = fault.some(b.guard.clone(),"unconfirmed clip target")?
+        let aspect = fault.some(guard.released,"unconfirmed clip target")?
+        for frame in frames {
+            let previous = state.asset.is_some()
+            state.advance(frame, g)?
+            if state.asset is .Some(asset) && (!previous || state.done) {
+                catalog.record_clip(dir, id, g.project, aspect, asset)?
+                report.set("media_id", json.id(asset.media_id))
+                report.set("workflow_id", json.id(fault.some(asset.workflow_id,"missing workflow ID")?))
+                report.set("state", json.s("remote_started"))
+                flow.save(dir, report)?
+            }
+        }
+        if state.done && state.asset is .Some(asset) {
+            diag.set("phase", json.s("download"))
+            diag.set("evidence", json.s("identified"))
+            diag.set("media_ids", json.list([json.id(asset.media_id)]))
+            report.set("state", json.s("download_pending"))
+            flow.save(dir, report)?
+            let target = host.join(dir,"${asset.media_id.text()}.part")
+            let url = fault.some(state.url.clone(),"clip ready, use recover for download")?
+            let file = media.save_result(mut b, url, target, aspect, true, asset.bytes)?
+            file.set("media_id", json.id(asset.media_id))
+            file.set("workflow_id", report.copy_at("workflow_id"))
+            report.set("files", json.list([file]))
+            report.set("state", json.s("complete"))
+            return
+        }
+    }
+    fail fault.stop("timed out waiting for clip, check Flow before retrying")
+}
+
+pub fn clips.run(mut b: Browser, action: str, input: J, submit: bool) -> J needs { Sys } fails { Stop } {
+    let g = clips.validated(action, input)?
+    fault.need(b.project == .Some(g.project),"wrong project")?
+    let cap = input.uint_at("max_credits") ?? 0
+    if submit { fault.need(input.id_at("id").is_some() && cap > 0,"credit_guard")? }
+    b.guard = .Some(g.clone())
+    let pattern = json.of([("urlPattern", json.s("https://flow.google.com/*/batchexecute*")), ("requestStage", json.s("Request"))])
+    let _ = b.call("Fetch.enable", json.of([("patterns", json.list([pattern]))]))?
+    surfaces.network(mut b, false)?
+    b.begin_capture()
+    let url = "https://flow.google.com/project/${g.project.text()}/edit/${g.media.text()}"
+    let nav = b.call("Page.navigate", json.of([("url", json.s(url))]))?
+    fault.need(nav.null_at("errorText"),"clip editor navigation failed")?
+    let workflow = clips.source(mut b, g)?
+    let data = clips.plan(action, input)?
+    let _ = clips.editor(mut b,"focus", data)?
+    if submit { let _ = b.call("Input.insertText", json.of([("text", input.copy_at("prompt"))]))? }
+    data.set("prompt", if submit { input.copy_at("prompt") } else { json.s("") })
+    let credits = fault.some(clips.editor(mut b,"price", data)?.uint_at("credits"),"credit_guard")?
+    data.set("credits", json.n(credits))
+    if action != "edit" { flow.escape(mut b)? }
+    if !submit {
+        b.check_before_submit(true)?
+        let _ = data.remove("prompt")
+        data.set("source_workflow_id", json.id(workflow))
+        data.set("settings_checked", json.b(true))
+        return data
+    }
+    fault.need(credits <= cap,"credit_guard")?
+    let id = fault.some(input.id_at("id"),"missing clip job ID")?
+    b.check_before_submit(true)?
+    let point = clips.editor(mut b,"target", data)?
+    let dir = batch.reserve_dir(id, .None)?
+    let lock = flow.activity(dir)?
+    defer host.close(move lock)
+    let report = json.of([("id", json.id(id)), ("project", json.id(g.project)), ("source_media_id", json.id(g.media)), ("source_workflow_id", json.id(workflow)),
+        ("action", json.s(action)), ("state", json.s("submission_uncertain")), ("retry", json.b(false)), ("credits", json.n(credits)), ("browser_mode", json.s(b.mode.name()))])
+    flow.save(dir, report)?
+    g.expected = .Some(workflow)
+    b.guard = .Some(g.clone())
+    let diag = json.of([("phase", json.s("submit"))])
+    let result = try clips.submit(mut b, point, id, dir, g, mut report, mut diag)
+    diag.set("submit_requests_seen", json.n(b.submit_requests))
+    if move result is .Err(e) {
+        let failed = diagnostics.stopped(report, diag, e)
+        flow.save_result(dir, mut failed)
+        fail fault.report(failed)
+    }
+    diag.set("phase", json.s("done"))
+    report.set("diagnostics", diag)
+    report.set("submitted", json.b(true))
+    flow.save_result(dir, mut report)
+    report
+}

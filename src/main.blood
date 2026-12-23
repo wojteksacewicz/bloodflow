@@ -1,0 +1,14 @@
+namespace bloodflow
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, host.RawFs } {
+        let args = std.os.args()
+        if words.like(args, "mcp") {
+            let _ = (try mcp.serve()).is_ok()
+            return 0
+        }
+        if words.like(args, "__worker") { return if (try worker.serve()).is_ok() { 0 } else { 1 } }
+        if words.like(args, "__batch *") { return if (try batch.background(args[1])).is_ok() { 0 } else { 1 } }
+        app.main(args) catch { std.sys.IoError { .. } => 1 }
+    }
+}

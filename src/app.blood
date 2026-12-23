@@ -1,0 +1,237 @@
+namespace bloodflow
+
+pub fn caps(mode: Mode) -> J needs { Sys } {
+    let budget: Option<Option<u64>> = try request.budget()
+    let limit: u64 = match budget { .Some(.Some(n)) => n, _ => 0 }
+    json.of([
+        ("version", json.s(VERSION)),
+        ("image", json.of([
+            ("model", json.s(IMAGE_MODEL)), ("aspects", json.strs(RATIOS_IMAGE)), ("max_refs", json.n(14)),
+            ("thinking", json.strs(LEVELS)), ("resolution", json.strs(SIZES_IMAGE)),
+        ])),
+        ("video", json.of([
+            ("model", json.s(VIDEO_MODEL)), ("aspects", json.strs(RATIOS_VIDEO)), ("resolution", json.strs(SIZES_VIDEO)),
+            ("max_credits", json.n(limit)), ("duration", json.list([json.n(3), json.n(15)])), ("max_refs", json.n(7)),
+        ])),
+        ("count", json.list([json.n(1), json.n(2), json.n(3), json.n(4)])),
+        ("browser_mode", json.s(mode.name())), ("browser_reuse", json.b(false)), ("headless", json.b(mode == .Headless)),
+        ("provider", json.s("flow.google.com")), ("live_verified", json.b(false)),
+        ("commands", json.strs([
+            "capabilities", "browser pin VERSION", "login", "logout", "open [PROJECT]", "stop", "clean [--older-than DAYS] [--yes]",
+            "uninstall [--keep-media] [--yes]", "update [--check]", "plan image|video", "models image|video PROJECT", "projects",
+            "check image|video", "image", "video", "status [--progress] [ID]", "mcp", "options image|video PROJECT", "credits",
+            "doctor [live [--deep PROJECT]]", "project create", "upload", "library", "download", "recover", "upscale plan|options|run",
+            "clip edit|extend plan|check|run", "design svg|layers", "batch plan|run|start", "batch status|cancel|accept-partial ID",
+        ])),
+    ])
+}
+
+pub fn app.uuid(text: str) -> std.Uuid fails { Stop } {
+    match json.parse_id(text) { .Some(id) => id, .None => fail fault.stop("invalid UUID") }
+}
+
+priv fn app.plan(mode: str, input: J, explicit: bool) -> J needs { Sys } fails { Stop } {
+    let (j, plan) = job.parse(mode, input, Mode.configured()?)?
+    if j.id is .Some(id) { batch.available(id, .None)? }
+    let seen: std.SecureMap<str, str> = fault.io(try std.SecureMap.new())?
+    let _ = j.validate_files(mut seen)?
+    let video = mode == "video"
+    let missing = request.missing(video)
+    plan.set("requires_live_check", json.b(true))
+    if j.out is .Some(path) { plan.set(if output.is_directory(path) { "out_dir" } else { "out_file" }, json.s(path)) }
+    if video && j.max_credits == 0 {
+        plan.set("next", json.s("set_max_credits"))
+        missing.push("max_credits")
+    }
+    if plan.null_at("project") {
+        if project.previous()? is .Some(id) {
+            j.validate_project(id)?
+            plan.set("project", json.id(id))
+        }
+    }
+    let unset = plan.null_at("project")
+    if unset && j.bound() {
+        missing.push("project")
+        plan.set("next", json.s("specify_project"))
+    }
+    if j.out is .Some(path) && !video && !output.is_directory(path) {
+        plan.set("possible_files", json.strs(output.image_targets(path)))
+    }
+    plan.set("validated", json.b(missing.is_empty()))
+    plan.set("missing_requirements", json.strs(missing))
+    plan.set("project_source", json.s(if explicit { "request" } else if host.env("BLOODFLOW_PROJECT").is_some() { "environment" } else if unset { "none" } else { "history" }))
+    plan
+}
+
+priv fn app.last_job() -> std.Uuid needs { Sys } fails { Stop } {
+    let pointer = fault.ctx(try host.read_json(host.join(host.home()?, "last-job/status.json")), "no recent generation")?
+    fault.some(pointer.id_at("id"), "missing last job ID")?
+}
+
+/// Runs one command the way both the CLI and MCP do.
+pub fn app.run(args: [str], move input: J) -> J needs { Sys } fails { Stop } {
+    let writes = words.any(args, ["batch run|start|plan", "image|video|upload", "project create", "clip * run", "upscale run"])
+    let names = words.any(args, ["plan *", "upscale plan", "clip * plan"]) && input.has("id")
+    if writes || names { batch.migrate()? }
+    let explicit = input.has("project")
+    request.prepare(args, mut input)?
+    if words.like(args, "plan|check image|video") {
+        if input.remove("wait") is .Some(wait) { fault.need(wait.boolean().is_some(), "wait must be boolean")? }
+    }
+    if words.like(args, "image|video") {
+        if input.remove("wait") is .Some(wait) {
+            if !fault.some(wait.boolean(), "wait must be boolean")? { return batch.single(args[0], input)? }
+        }
+    }
+    if args.len() == 0 || words.like(args, "capabilities|--help") { return caps(Mode.configured()?) }
+    if words.like(args, "--version") { return json.of([("version", json.s(VERSION))]) }
+    if words.like(args, "plan *") { return app.plan(args[1], input, explicit)? }
+    if words.any(args, ["status", "status --progress"]) { return batch.job_status(app.last_job()?, args.len() == 2)? }
+    if words.like(args, "status *") { return batch.job_status(app.uuid(args[1])?, false)? }
+    if words.like(args, "status --progress *") { return batch.job_status(app.uuid(args[2])?, true)? }
+    if words.like(args, "browser pin *") { return pin.approve(args[2])? }
+    if words.like(args, "login") {
+        let _ = worker.send(args, .Null, .None, [])?
+        return login.run()?
+    }
+    if words.like(args, "logout") { return lifecycle.logout()? }
+    if words.like(args, "open") { return login.open(.None)? }
+    if words.like(args, "open *") {
+        let id = app.uuid(args[1])?
+        fault.need(id != std.Uuid.nil(), "empty project ID")?
+        return login.open(.Some(id))?
+    }
+    if words.like(args, "clean ..") { return lifecycle.clean(args[1..args.len()])? }
+    if words.like(args, "uninstall ..") { return lifecycle.uninstall(args[1..args.len()])? }
+    if words.like(args, "update ..") { return lifecycle.update(args[1..args.len()])? }
+    let result = dispatch.route(args, input)?
+    if result.true_at("status_write_failed") {
+        if !result.is_at("code", "flow_security_warning") { result.set("code", json.s("status_write_failed")) }
+        result.set("detail", json.s("result available but status could not be saved, keep the files and do not resubmit"))
+        fail fault.report(result)
+    }
+    result
+}
+
+priv fn app.code_for(e: Stop, detail: str) -> str {
+    let known: J = match e.report_of() { .Some(v) => v.to_owned(), .None => .Null }
+    if known.text_at("code") is .Some(code) { return code.to_owned() }
+    if e.kind is .BadField { return "invalid_request" }
+    if e.kind is .NoProject { return "project_unavailable" }
+    if security_stop(detail) { return "flow_security_warning" }
+    if detail.contains("owner login required") { return "login_required" }
+    if detail.contains("credit_guard") { return "credit_guard" }
+    let state: str = known.word("state")
+    match state {
+        "submission_uncertain" | "delivery_failed" | "upload_uncertain" | "refused" | "partial" => state,
+        "blocked" | "stopped_before_submit" => "failed_before_submit",
+        _ => "invalid_request",
+    }
+}
+
+/// The JSON a command prints: its result, or a problem report for its failure.
+pub fn app.response(move r: Result<J, Stop>) -> J {
+    match move r {
+        .Ok(v) => v,
+        .Err(e) => {
+            let detail = e.full()
+            let code = app.code_for(e, detail)
+            let out: J = match e.report_of() { .Some(v) => v.to_owned(), .None => json.obj() }
+            if code == "login_required" {
+                out.set("next", json.s("login"))
+                out.set("command", json.s("bloodflow login"))
+            }
+            if code == "project_unavailable" { out.set("command", json.s("bloodflow projects")) }
+            out.set("code", json.s(code))
+            out.set("detail", json.s(detail))
+            out.set("retry", json.b(false))
+            out.set("type", json.s("about:blank"))
+            out.set("title", json.s("Flow request stopped"))
+            out
+        },
+    }
+}
+
+pub fn app.print(v: J) needs { Sys } fails { std.sys.IoError } {
+    let out = v.encode()
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Whether stdin has something to read now. With `closed` set, an open and silent pipe is an
+/// error, so a paid command never guesses that no JSON was coming.
+priv fn app.stdin_ready(closed: bool) -> bool needs { Sys } fails { Stop } {
+    let fds = std.os.poll_batch(0, std.os.POLLIN)
+    let ready = fault.os(try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0))?
+    if ready == 0 {
+        fault.need(!closed, "stdin pipe still open, send the entire job as JSON or close stdin for a positional prompt")?
+        return false
+    }
+    fds.items[0].revents & std.os.POLLIN != 0
+}
+
+priv fn app.positional(args: [str]) -> J needs { Sys } fails { Stop } {
+    let prompt = args[args.len() - 1].clone()
+    fault.need(!prompt.starts_with("-"), "unknown option or missing prompt, use JSON for leading dashes")?
+    if !std.sys.Stdio.is_tty(0) {
+        let buf = std.bytes.Bytes.new()
+        while app.stdin_ready(args[0] == "video")? {
+            buf.clear()
+            if fault.io(try std.sys.Stdio.read_in(mut buf))? == 0 { break }
+            fault.need(words.is_blank(buf), "use either a positional prompt or JSON on stdin")?
+        }
+    }
+    let wait = !(args.len() == 3 && args[1] == "--no-wait")
+    let command: Vec<str> = if words.like(args, "plan|check ..") { [args[0].clone(), args[1].clone()] } else { [args[0].clone()] }
+    app.run(command, json.of([("prompt", json.s(prompt)), ("wait", json.b(wait))]))?
+}
+
+priv fn app.stdin_json(args: [str]) -> J needs { Sys } fails { Stop } {
+    let optional = dispatch.optional_json(args)
+    let raw = std.bytes.Bytes.new()
+    if !optional || !std.sys.Stdio.is_tty(0) {
+        let max: u64 = if args[0] == "batch" { 8388608 } else { 262144 }
+        while fault.io(try std.sys.Stdio.read_in(mut raw))? > 0 { fault.need(raw.len() <= max, "request too large")? }
+    }
+    if optional && words.is_blank(raw) { return json.obj() }
+    json.parse_unique(raw) catch {
+        json.Bad.Duplicate => fail Stop { kind: .Plain, chain: ["expected JSON on stdin", "duplicate JSON field"] },
+        json.Bad.Malformed => fail Stop { kind: .Plain, chain: ["expected JSON on stdin", "malformed JSON"] },
+    }
+}
+
+priv fn app.batch_help() -> J {
+    json.of([
+        ("usage", json.s("bloodflow batch plan|run|start < jobs.json")),
+        ("example", json.of([("jobs", json.list([json.of([("mode", json.s("image")), ("prompt", json.s("Sunset"))])]))])),
+        ("budget", json.s("Set per_video_credits or max_credits per video. The sum must fit the batch and environment caps.")),
+        ("resume", json.s("Use run with the identical manifest and batch ID. Inspect uncertain jobs before taking action.")),
+        ("actions", json.s("status|cancel|accept-partial ID")),
+    ])
+}
+
+priv fn app.answer(args: [str]) -> J needs { Sys } fails { Stop } {
+    if words.one_of("--help", args) || words.one_of("-h", args) {
+        if args[0] == "batch" { return app.batch_help() }
+        for a in args { if is_mode(a) { return mcp.help(a, args[0]) } }
+        return caps(Mode.configured()?)
+    }
+    if words.any(args, ["image|video --no-wait *", "image|video *", "plan|check image|video *"]) { return app.positional(args)? }
+    let input: J = if dispatch.takes_json(args) { app.stdin_json(args)? } else { .Null }
+    app.run(args, input)?
+}
+
+pub fn app.main(args: [str]) -> u8 needs { Sys } fails { std.sys.IoError } {
+    if words.like(args, "--version") {
+        std.sys.Stdio.write_out("{\"version\":\"${VERSION}\"}\n")?
+        return 0
+    }
+    let result = try app.answer(args)
+    let failed = result.is_err()
+    let out = app.response(move result)
+    app.print(out)?
+    if out.true_at("status_write_failed") { return 1 }
+    let partial = out.is_at("state", "partial") || out.is_at("partial.state", "partial")
+    if partial && !words.any(args, ["status ..", "batch status .."]) { return 2 }
+    if failed { 1 } else { 0 }
+}

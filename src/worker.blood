@@ -1,0 +1,52 @@
+/// Every browser command runs in a child process, so a killed terminal or MCP client cannot take
+/// the browser, its profile lock or a half-written receipt down with it.
+namespace bloodflow
+
+pub fn worker.send(args: [str], input: J, batch_id: Option<std.Uuid>, digests: Vec<str>) -> J needs { Sys } fails { Stop } {
+    let root = host.home()?
+    fault.need(host.is_private(root)?, "profile directory must be private")?
+    let gate = host.open_lock(host.join(root, "queue"))?
+    defer host.close(move gate)
+    host.lock(gate)?
+    if words.like(args, "stop|login") { return json.of([("stopped", json.b(false))]) }
+    let message = json.of([
+        ("args", json.strs(args)), ("batch_id", if batch_id is .Some(id) { json.id(id) } else { .Null }),
+        ("digests", json.strs(digests)), ("input", input.clone()),
+    ]).encode()
+    let cmd = std.sys.command(host.self_path()?)
+    std.sys.arg(mut cmd, "__worker")
+    std.sys.in_dir(mut cmd, root)
+    let answer = worker.exchange(cmd, message) catch { std.sys.IoError { .. } => fail diagnostics.worker_lost(input) }
+    let result: J = json.parse(answer) catch { json.Bad.Malformed | json.Bad.Duplicate => fail diagnostics.worker_lost(input) }
+    if result.text_at("detail").is_some() { fail fault.report(result) }
+    result
+}
+
+priv fn worker.exchange(cmd: std.sys.Command, message: [u8]) -> std.bytes.Bytes needs { Sys } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    let out = std.bytes.Bytes.new()
+    let sent = try child.write_all(message)
+    child.close_stdin()
+    let read = try worker.drain(mut child, mut out)
+    let _ = std.sys.IoChild.wait(move child)?
+    if move sent is .Err(e) { fail e }
+    if move read is .Err(e) { fail e }
+    out
+}
+
+priv fn worker.drain(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) fails { std.sys.IoError } {
+    while child.read_stdout_some(mut out)? > 0 {}
+}
+
+pub fn worker.serve() needs { Sys } fails { Stop } {
+    let raw = std.bytes.Bytes.new()
+    while fault.io(try std.sys.Stdio.read_in(mut raw))? > 0 { fault.need(raw.len() <= 9437184, "request too large")? }
+    let request: J = json.parse(raw) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("invalid worker request") }
+    let lease = host.open_lock(host.join(host.home()?, "daemon.lock"))?
+    defer host.close(move lease)
+    host.lock(lease)?
+    let args = job.texts(request.copy_at("args")) ?? []
+    let digests = job.texts(request.copy_at("digests")) ?? []
+    let result = try dispatch.execute(args, request.copy_at("input"), Mode.configured()?, request.id_at("batch_id"), digests)
+    fault.io(try app.print(app.response(move result)))?
+}

@@ -1,0 +1,149 @@
+/// A Chrome process and the socket it speaks DevTools over: JSON messages, each ended by a zero byte.
+namespace bloodflow
+
+pub struct Pipe {
+    pid: i32 = 0,
+    socket: i32 = -1,
+    inbox: std.bytes.Bytes,
+    start: u64 = 0,
+    seen: u64 = 0,
+    ended: bool = false,
+}
+
+@derive(Copy) pub enum pipe.Ready { Yes, TimedOut }
+
+/// Starts `argv` in its own process group. Chrome reads messages from fd 3 and writes replies to fd 4.
+pub fn pipe.spawn(argv: Vec<str>) -> Pipe needs { Sys } fails { Stop } {
+    let (local, remote) = std.os.unix_pair() catch { std.os.Errno { code } => fail fault.errno(code) }
+    let near = std.os.into_raw(move local)
+    errdefer pipe.shut(near)
+    let low = std.os.into_raw(move remote)
+    // A descriptor above 4 keeps dup2 from copying it onto itself, which would leave it close-on-exec.
+    let lifted = try std.os.Libc.fcntl(low, if std.os.linux() { 1030 } else { 67 }, 10)
+    pipe.shut(low)
+    let far = fault.os(move lifted)?
+    defer pipe.shut(far)
+    let flags = fault.os(try std.os.Libc.fcntl(near, std.os.F_GETFL, 0))?
+    let _ = fault.os(try std.os.Libc.fcntl(near, std.os.F_SETFL, flags | std.os.O_NONBLOCK))?
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    pipe.done(std.sys.ProcSys.actions_init(mut actions))?
+    for fd in [3i32, 4] { pipe.done(std.sys.ProcSys.actions_dup(mut actions, far, fd))? }
+    pipe.done(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", 0, 0))?
+    for fd in [1i32, 2] { pipe.done(std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", 1, 0))? }
+    pipe.done(std.sys.ProcSys.attrs_init(mut attrs))?
+    pipe.done(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP))?
+    pipe.done(std.sys.ProcSys.attrs_pgroup(mut attrs, 0))?
+    let pid = std.sys.SpawnPid { value: 0 }
+    let launched = try { fault.os(try std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, host.environ()))? }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = fault.ctx(move launched, "browser launch failed")?
+    Pipe { pid: pid.value, socket: near, inbox: std.bytes.Bytes.with_capacity(65536) }
+}
+
+priv fn pipe.done(code: i32) fails { Stop } {
+    if code != 0 { fail fault.errno(code) }
+}
+
+pub fn pipe.shut(raw: i32) needs { Sys } { if raw >= 0 { host.close(std.os.from_raw(raw)) } }
+
+/// Whether Chrome has exited, reaping it if so.
+pub fn Pipe.exited(mut p: Pipe) -> bool needs { Sys } {
+    if p.ended { return true }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let got: Option<i32> = try std.sys.ProcSys.wait(p.pid, mut status, std.sys.WNOHANG)
+    p.ended = got != .Some(0)
+    p.ended
+}
+
+/// Waits up to two seconds for Chrome to leave, then ends its whole process group.
+pub fn Pipe.close(mut p: Pipe) needs { Sys } {
+    if p.pid > 0 {
+        for _ in 0..200 {
+            if p.exited() { break }
+            host.sleep_ms(10)
+        }
+        if !p.ended {
+            let _ = std.sys.ProcSys.kill(0 - p.pid, std.sys.SIGKILL)
+            let status = std.sys.SpawnStatus { value: 0 }
+            let _ = std.sys.ProcSys.wait(p.pid, mut status, 0) catch { std.os.Errno { .. } => 0 }
+        }
+    }
+    pipe.shut(p.socket)
+    p.socket = -1
+    p.pid = 0
+}
+
+/// Waits until the socket is ready for `events` or `deadline` passes.
+priv fn Pipe.wait(p: Pipe, events: i16, deadline: u64) -> pipe.Ready needs { Sys } fails { Stop } {
+    loop {
+        let now = host.now()
+        if now >= deadline { return .TimedOut }
+        let ms = std.num.min((deadline - now + host.MILLI - 1) / host.MILLI, 60000)
+        let fds = std.os.poll_batch(p.socket, events)
+        match (try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms.to_i32())) {
+            .Ok(n) => if n > 0 { return .Yes },
+            .Err(e) => if e.code != std.os.EINTR { fail fault.errno(e.code) },
+        }
+    }
+}
+
+priv fn pipe.expired() -> Stop { fault.stop("browser command deadline exceeded") }
+
+pub fn Pipe.send(mut p: Pipe, message: J, deadline: u64) needs { Sys } fails { Stop } {
+    let bytes = message.encode()
+    bytes.push_byte(0)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if p.wait(std.os.POLLOUT, deadline)? is .TimedOut { fail pipe.expired() }
+        match (try std.os.Libc.write(p.socket, bytes.view_of()[at..bytes.len()])) {
+            .Ok(n) => {
+                fault.need(n > 0, "browser disconnected")?
+                at += n.to_u64()
+            },
+            .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { fail fault.errno(e.code) },
+        }
+    }
+}
+
+/// Whether bytes arrive within `timeout_ms`. They may be only the first part of a message.
+pub fn Pipe.arrives(p: Pipe, timeout_ms: u64) -> bool needs { Sys } fails { Stop } {
+    p.start < p.inbox.len() || p.wait(std.os.POLLIN, host.now() + timeout_ms * host.MILLI)? is .Yes
+}
+
+pub fn Pipe.receive(mut p: Pipe, deadline: u64) -> J needs { Sys } fails { Stop } {
+    let end = loop {
+        let len = p.inbox.len()
+        let hit = std.bytes.find_byte(p.inbox, p.seen, len, 0)
+        if hit < len { break hit }
+        p.seen = len
+        fault.need(len - p.start < 33554432, "browser message too large")?
+        p.fill(deadline)?
+    }
+    let message: J = json.parse(p.inbox.view_of()[p.start..end]) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("invalid browser message") }
+    p.start = end + 1
+    p.seen = end + 1
+    if p.start == p.inbox.len() {
+        p.inbox.clear()
+        p.start = 0
+        p.seen = 0
+    }
+    message
+}
+
+priv fn Pipe.fill(mut p: Pipe, deadline: u64) needs { Sys } fails { Stop } {
+    if p.start > 0 {
+        p.inbox.consume(p.start)
+        p.seen -= p.start
+        p.start = 0
+    }
+    if p.wait(std.os.POLLIN, deadline)? is .TimedOut { fail pipe.expired() }
+    let fd = std.os.from_raw(p.socket)
+    let got = try p.inbox.read_from_fd(fd, 65536)
+    let _ = std.os.into_raw(move fd)
+    match (move got) {
+        .Ok(n) => fault.need(n > 0, "browser disconnected")?,
+        .Err(e) => if e.code != std.os.EAGAIN && e.code != std.os.EINTR { fail fault.errno(e.code) },
+    }
+}

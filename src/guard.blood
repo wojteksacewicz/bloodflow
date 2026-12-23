@@ -1,0 +1,79 @@
+namespace bloodflow
+
+pub struct Guard {
+    project: std.Uuid, media: std.Uuid, duration: Option<u64> = .None,
+    expected: Option<std.Uuid> = .None, released: Option<str> = .None
+}
+
+pub fn Guard.rpc(g: Guard) -> str { if g.duration.is_some() { "fZytfe" } else { "jIps6" } }
+
+priv fn Guard.aspect(g: Guard, inner: J) -> Option<str> {
+    let .Some(workflow) = g.expected else { return .None }
+    let entries = inner.copy_at("0")
+    if !inner.is_list() || !entries.is_list() || entries.len() != 1 { return .None }
+    let entry = entries.copy_at("0")
+    if !entry.is_list() || !entry.copy_at("0").is_list() || !entry.is_at("0.1", workflow.text()) { return .None }
+    if !entry.null_at("8") && entry.copy_at("8") != json.list([]) { return .None }
+    if !inner.null_at("1.5") && !inner.is_at("1.5", g.project.text()) { return .None }
+    let model = entry.word("2")
+    let key = match g.duration { .None => "macaron_cookie_edit", .Some(d) => "macaron_cookie_extend_${d}s" }
+    if model != key && !model.starts_with("${key}_") { return .None }
+    match entry.uint_at("3") ?? 0 { 1 => .Some("9:16"), 2 => .Some("16:9"), _ => .None }
+}
+
+pub fn clips.allows(mut g: Guard, request: J) -> bool {
+    if !request.is_at("method","POST") || !request.is_text_at("url") || !request.is_text_at("postData") { return false }
+    let data = browser.form_values(request.word("postData"),"f.req")
+    if data.len() != 1 { return false }
+    let .Ok(outer) = try json.parse(data[0]) else { return false }
+    if !outer.is_list() || outer.len() != 1 { return false }
+    let frames = outer.copy_at("0")
+    if !frames.is_list() || frames.len() == 0 { return false }
+    let approved: Option<str> = .None
+    let ids: Vec<str> = []
+    for f in frames.items() {
+        if !f.is_list() || !f.is_text_at("0") { return false }
+        let rpc = f.word("0")
+        ids.push(rpc.clone())
+        if rpc == g.rpc() {
+            if approved.is_some() || g.released.is_some() { return false }
+            let .Ok(inner) = try json.parse(f.word("1")) else { return false }
+            approved = g.aspect(inner)
+            if approved.is_none() { return false }
+        } else if rpc == "rqZuUc" {
+            let .Ok(scene) = try json.parse(f.word("1")) else { return false }
+            if g.duration.is_none() || g.expected.is_none() || !scene.is_list() || !scene.is_at("0","projects/${g.project.text()}") ||
+                scene.copy_at("1") != json.list([json.id(g.media)]) { return false }
+        } else if diagnostics.is_submit_rpc(rpc) || words.one_of(rpc, ["p0UkFb","SPrCad","b7qELb"]) { return false }
+    }
+    let url = request.word("url")
+    if (try url.find("?")) is .Ok(at) {
+        for group in browser.form_values(url[at+1..url.len()],"rpcids") {
+            if group.is_empty() && !ids.contains("") { return false }
+            for rpc in group.split(",") { if !ids.contains(rpc) { return false } }
+        }
+    }
+    if approved.is_some() { g.released = move approved }
+    true
+}
+
+test "form values decode plus, percent escapes and invalid UTF-8 before checking RPC ids" {
+    assert browser.form_values("rpcids=a+b&other=x&r%70cids=%2B%FF%2C%zz","rpcids") == ["a b","+�,%zz"]
+}
+
+test "only authorized extension scenes may refer to exactly the selected media" {
+    let p = app.uuid("11111111-1111-4111-8111-111111111111")?
+    let m = app.uuid("22222222-2222-4222-8222-222222222222")?
+    let g = Guard { project: p, media: m, duration: .Some(4) }
+    for (ids, ok) in [(json.list([json.id(m)]), true), (json.list([json.id(m), json.id(m)]), false), (json.list([json.id(p)]), false)] {
+        let scene = json.list([json.s("projects/${p.text()}"), ids.clone()])
+        let rpc = json.list([json.s("rqZuUc"), json.s(scene.show())])
+        let data = json.list([json.list([rpc])])
+        let req = json.of([("method", json.s("POST")), ("url", json.s("?rpcids=rqZuUc")), ("postData", json.s("f.req=${data.show()}"))])
+        g.expected = .None
+        assert !clips.allows(mut g, req)
+        g.expected = .Some(m)
+        assert clips.allows(mut g, req) == ok
+        assert g.released.is_none()
+    }
+}

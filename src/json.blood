@@ -1,0 +1,528 @@
+namespace bloodflow
+
+@derive(Eq)
+pub enum J {
+    Null,
+    Bool { v: bool },
+    U { v: u64 },
+    I { v: i64 },
+    F { v: f64 },
+    Str { v: str },
+    List { items: Vec<J> },
+    Obj { keys: Vec<str>, vals: Vec<J> },
+}
+
+@derive(Copy, Eq, Show) pub enum json.Bad { Malformed, Duplicate }
+
+pub fn json.s(text: str) -> J { .Str { v: text.clone() } }
+pub fn json.n(v: u64) -> J { .U { v } }
+pub fn json.b(v: bool) -> J { .Bool { v } }
+pub fn json.id(v: std.Uuid) -> J { .Str { v: v.text() } }
+pub fn json.list(move items: Vec<J>) -> J { .List { items } }
+pub fn json.obj() -> J { .Obj { keys: [], vals: [] } }
+
+pub fn json.f(v: f64) -> J { .F { v } }
+
+pub fn json.int(v: i64) -> J { if v < 0 { .I { v } } else { .U { v: v.to_u64() } } }
+
+pub fn json.strs(items: [str]) -> J {
+    let out = Vec.with_capacity<J>(items.len())
+    for item in items { out.push(json.s(item)) }
+    json.list(move out)
+}
+
+pub fn json.opt(v: Option<str>) -> J {
+    match v {
+        .Some(text) => json.s(text),
+        .None => .Null,
+    }
+}
+
+pub fn json.of(move pairs: Vec<(str, J)>) -> J {
+    let n = pairs.len()
+    let keys = Vec.with_capacity<str>(n)
+    let vals = Vec.with_capacity<J>(n)
+    for (k, v) in move pairs {
+        let (at, hit) = if keys.is_empty() || keys[keys.len() - 1].cmp(k) is .Less { (keys.len(), false) } else { json.slot(keys, k) }
+        if hit { vals[at] = v } else {
+            keys.insert(at, k) ?? ()
+            vals.insert(at, v) ?? ()
+        }
+    }
+    .Obj { keys, vals }
+}
+
+priv fn json.slot(keys: Vec<str>, key: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match keys[mid].cmp(key) {
+            .Less => { lo = mid + 1 },
+            .Equal => { return (mid, true) },
+            .Greater => { hi = mid },
+        }
+    }
+    (lo, false)
+}
+
+pub fn J.set(mut v: J, key: str, move value: J) {
+    match move std.mem.replace(mut v, J.Null) {
+        .Obj { keys, vals } => {
+            let (at, hit) = json.slot(keys, key)
+            if hit { vals[at] = value } else {
+                keys.insert(at, key.clone()) ?? ()
+                vals.insert(at, value) ?? ()
+            }
+            v = .Obj { keys, vals }
+        },
+        .Null => { v = .Obj { keys: [key.clone()], vals: [value] } },
+        other => { v = other },
+    }
+}
+
+pub fn J.remove(mut v: J, key: str) -> Option<J> {
+    match move std.mem.replace(mut v, J.Null) {
+        .Obj { keys, vals } => {
+            let (at, hit) = json.slot(keys, key)
+            let gone: Option<J> = .None
+            if hit {
+                let _ = (try keys.remove(at)).is_ok()
+                gone = try vals.remove(at)
+            }
+            v = .Obj { keys, vals }
+            gone
+        },
+        other => {
+            v = other
+            .None
+        },
+    }
+}
+
+pub fn J.push(mut v: J, move value: J) {
+    match move std.mem.replace(mut v, J.Null) {
+        .List { items } => {
+            items.push(value)
+            v = .List { items }
+        },
+        other => { v = other },
+    }
+}
+
+pub fn J.get(v: J, key: str) -> Option<view J> {
+    match v {
+        .Obj { keys, vals } => {
+            let (at, hit) = json.slot(keys, key)
+            if hit { .Some(vals[at]) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// `path` is keys and list positions joined by dots, as in `"params.request.url"` or `"5.2"`.
+pub fn J.at(v: J, path: str) -> Option<view J> {
+    let end = path.find(".") ?? path.len()
+    let head: view str = path[0..end]
+    let next: Option<view J> = match v {
+        .List { items } => {
+            let i = std.num.parse_u64(head) ?? std.u64.MAX
+            if i < items.len() { Option.Some(items[i]) } else { .None }
+        },
+        _ => v.get(head),
+    }
+    if end == path.len() { return next }
+    match next {
+        .Some(inner) => inner.at(path[end + 1..path.len()]),
+        .None => .None,
+    }
+}
+
+pub fn J.text(v: J) -> Option<view str> {
+    match v { .Str { v: t } => .Some(t), _ => .None }
+}
+pub fn J.uint(v: J) -> Option<u64> {
+    match v { .U { v: x } => .Some(x), _ => .None }
+}
+pub fn J.sint(v: J) -> Option<i64> {
+    match v {
+        .I { v: x } => .Some(x),
+        .U { v: x } if x <= 9223372036854775807 => .Some(x.to_i64()),
+        _ => .None,
+    }
+}
+pub fn J.float(v: J) -> Option<f64> {
+    match v {
+        .F { v: x } => .Some(x),
+        .U { v: x } => .Some(x.to_f64()),
+        .I { v: x } => .Some(x.to_f64()),
+        _ => .None,
+    }
+}
+pub fn J.boolean(v: J) -> Option<bool> {
+    match v { .Bool { v: x } => .Some(x), _ => .None }
+}
+pub fn J.is_obj(v: J) -> bool { v is .Obj { .. } }
+pub fn J.is_list(v: J) -> bool { v is .List { .. } }
+pub fn J.is_text(v: J) -> bool { v is .Str { .. } }
+pub fn J.is_null(v: J) -> bool { v is .Null }
+pub fn J.len(v: J) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Obj { keys, .. } => keys.len(),
+        _ => 0,
+    }
+}
+pub fn J.has(v: J, key: str) -> bool { v.get(key).is_some() }
+
+/// Views of a list's items, or nothing for any other value.
+pub fn J.items(v: J) -> Vec<view J> {
+    let out: Vec<view J> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let x: view J = items[i]
+            out.push(x)
+        }
+    }
+    out
+}
+
+pub fn J.keys(v: J) -> Vec<str> {
+    match v { .Obj { keys, .. } => keys.clone(), _ => [] }
+}
+
+pub fn J.text_at(v: J, path: str) -> Option<view str> {
+    match v.at(path) { .Some(x) => x.text(), .None => .None }
+}
+/// An owned copy of the text at `path`, or an empty string when there is none.
+pub fn J.word(v: J, path: str) -> str { (v.text_at(path) ?? "").to_owned() }
+pub fn J.is_text_at(v: J, path: str) -> bool { v.text_at(path).is_some() }
+pub fn J.uint_at(v: J, path: str) -> Option<u64> {
+    match v.at(path) { .Some(x) => x.uint(), .None => .None }
+}
+pub fn J.float_at(v: J, path: str) -> Option<f64> {
+    match v.at(path) { .Some(x) => x.float(), .None => .None }
+}
+pub fn J.is_at(v: J, path: str, want: str) -> bool {
+    match v.text_at(path) { .Some(t) => t == want, .None => false }
+}
+pub fn J.true_at(v: J, path: str) -> bool {
+    match v.at(path) { .Some(x) => x is .Bool { v: true }, .None => false }
+}
+/// True when `path` is missing or null, which is how serde_json indexing reads both.
+pub fn J.null_at(v: J, path: str) -> bool {
+    match v.at(path) { .Some(x) => x.is_null(), .None => true }
+}
+/// A copy of the value at `path`, or null.
+pub fn J.copy_at(v: J, path: str) -> J {
+    let .Some(x) = v.at(path) else { return .Null }
+    x.to_owned()
+}
+pub fn J.id_at(v: J, path: str) -> Option<std.Uuid> {
+    match v.text_at(path) { .Some(t) => json.parse_id(t), .None => .None }
+}
+
+/// Accepts what Rust's `Uuid::parse_str` accepts: hyphenated, bare, braced and `urn:uuid:` forms.
+pub fn json.parse_id(text: str) -> Option<std.Uuid> {
+    let t: view str = text
+    if t.starts_with("urn:uuid:") { t = t[9..t.len()] }
+    else if t.len() == 38 && t.starts_with("{") && t.ends_with("}") { t = t[1..37] }
+    if t.len() == 32 {
+        if t.contains("-") { return .None }
+        let full = "${t[0..8]}-${t[8..12]}-${t[12..16]}-${t[16..20]}-${t[20..32]}"
+        return try { Option.Some(std.Uuid.parse(full)?) } catch { std.Malformed { .. } => .None }
+    }
+    if t.len() != 36 { return .None }
+    try { Option.Some(std.Uuid.parse(t)?) } catch { std.Malformed { .. } => .None }
+}
+
+const json.HEX: str = "0123456789abcdef"
+
+priv fn json.put_str(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte('"')
+    let raw: [u8] = text
+    let hex: [u8] = json.HEX
+    let from: u64 = 0
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        out.push_bytes(raw[from..i])
+        from = i + 1
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"),
+            12 => out.push_str("\\f"),
+            _ => {
+                out.push_str("\\u00")
+                out.push_byte(hex[(c >> 4).to_u64()])
+                out.push_byte(hex[(c & 15).to_u64()])
+            },
+        }
+    }
+    out.push_bytes(raw[from..raw.len()])
+    out.push_byte('"')
+}
+
+pub fn J.write(v: J, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { v: x } => out.push_str(if x { "true" } else { "false" }),
+        .U { v: x } => out.push_u64(x),
+        .I { v: x } => out.push_i64(x),
+        .F { v: x } => {
+            let t = std.text.show(x)
+            out.push_str(t)
+            if !(t.contains(".") || t.contains("e")) { out.push_str(".0") }
+        },
+        .Str { v: t } => json.put_str(mut out, t),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                items[i].write(mut out)
+            }
+            out.push_byte(']')
+        },
+        .Obj { keys, vals } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                json.put_str(mut out, keys[i])
+                out.push_byte(':')
+                vals[i].write(mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+pub fn J.encode(v: J) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    v.write(mut out)
+    out
+}
+
+pub fn J.show(v: J) -> str {
+    let out = v.encode()
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@derive(Copy) priv struct json.Reader { at: u64, unique: bool }
+
+priv fn json.skip(raw: [u8], mut r: json.Reader) {
+    while r.at < raw.len() && (raw[r.at] == ' ' || raw[r.at] == '\n' || raw[r.at] == '\r' || raw[r.at] == '\t') { r.at += 1 }
+}
+
+priv fn json.word(raw: [u8], mut r: json.Reader, want: str) fails { json.Bad } {
+    let end = r.at + want.len()
+    let bytes: [u8] = want
+    if end > raw.len() || !raw[r.at..end].eq(bytes) { fail .Malformed }
+    r.at = end
+}
+
+priv fn json.hex4(raw: [u8], mut r: json.Reader) -> u32 fails { json.Bad } {
+    if r.at + 4 > raw.len() { fail .Malformed }
+    let v: u32 = 0
+    for i in r.at..r.at + 4 {
+        let c = raw[i]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail .Malformed }
+        v = v * 16 + d.to_u32()
+    }
+    r.at += 4
+    v
+}
+
+priv fn json.put_char(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 { out.push_byte(c.to_u8()) } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+priv fn json.read_str(raw: [u8], mut r: json.Reader) -> str fails { json.Bad } {
+    r.at += 1
+    let from = r.at
+    while r.at < raw.len() && raw[r.at] != '"' && raw[r.at] != '\\' && raw[r.at] >= 32 { r.at += 1 }
+    if r.at >= raw.len() { fail .Malformed }
+    if raw[r.at] == '"' {
+        let text = std.text.from_utf8_slice(raw[from..r.at]) catch { std.Malformed { .. } => fail .Malformed }
+        r.at += 1
+        return text
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw[from..r.at])
+    loop {
+        if r.at >= raw.len() { fail .Malformed }
+        let c = raw[r.at]
+        r.at += 1
+        if c == '"' { break }
+        if c < 32 { fail .Malformed }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if r.at >= raw.len() { fail .Malformed }
+        let e = raw[r.at]
+        r.at += 1
+        match e {
+            '"' => out.push_byte('"'),
+            '\\' => out.push_byte('\\'),
+            '/' => out.push_byte('/'),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'u' => {
+                let hi = json.hex4(raw, mut r)?
+                if hi >= 0xdc00 && hi < 0xe000 { fail .Malformed }
+                if hi >= 0xd800 && hi < 0xdc00 {
+                    json.word(raw, mut r, "\\u")?
+                    let lo = json.hex4(raw, mut r)?
+                    if lo < 0xdc00 || lo > 0xdfff { fail .Malformed }
+                    json.put_char(mut out, 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+                } else { json.put_char(mut out, hi) }
+            },
+            _ => fail .Malformed,
+        }
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => fail .Malformed }
+}
+
+priv fn json.digits(raw: [u8], mut r: json.Reader) fails { json.Bad } {
+    let from = r.at
+    while r.at < raw.len() && raw[r.at] >= '0' && raw[r.at] <= '9' { r.at += 1 }
+    if r.at == from { fail .Malformed }
+}
+
+priv fn json.read_num(raw: [u8], mut r: json.Reader) -> J fails { json.Bad } {
+    let from = r.at
+    let minus = raw[r.at] == '-'
+    if minus { r.at += 1 }
+    let first = r.at
+    json.digits(raw, mut r)?
+    if raw[first] == '0' && r.at > first + 1 { fail .Malformed }
+    let whole = true
+    if r.at < raw.len() && raw[r.at] == '.' {
+        whole = false
+        r.at += 1
+        json.digits(raw, mut r)?
+    }
+    if r.at < raw.len() && (raw[r.at] == 'e' || raw[r.at] == 'E') {
+        whole = false
+        r.at += 1
+        if r.at < raw.len() && (raw[r.at] == '+' || raw[r.at] == '-') { r.at += 1 }
+        json.digits(raw, mut r)?
+    }
+    let text = std.text.from_utf8_slice(raw[from..r.at]) catch { std.Malformed { .. } => fail .Malformed }
+    if whole && !minus {
+        let v: Option<u64> = try std.num.parse_u64(text)
+        if v is .Some(x) { return .U { v: x } }
+    }
+    if whole && minus && text != "-0" {
+        let v: Option<i64> = try std.num.parse_i64(text)
+        if v is .Some(x) { return .I { v: x } }
+    }
+    let v = std.num.parse_f64(text) catch { std.Malformed { .. } => fail .Malformed }
+    if !v.is_finite() { fail .Malformed }
+    .F { v }
+}
+
+priv fn json.read_value(raw: [u8], mut r: json.Reader, depth: u64) -> J fails { json.Bad } {
+    json.skip(raw, mut r)
+    if r.at >= raw.len() || depth > 127 { fail .Malformed }
+    let c = raw[r.at]
+    match c {
+        '"' => .Str { v: json.read_str(raw, mut r)? },
+        '{' => {
+            let keys: Vec<str> = []
+            let vals: Vec<J> = []
+            r.at += 1
+            json.skip(raw, mut r)
+            if r.at < raw.len() && raw[r.at] == '}' {
+                r.at += 1
+                return .Obj { keys, vals }
+            }
+            loop {
+                json.skip(raw, mut r)
+                if r.at >= raw.len() || raw[r.at] != '"' { fail .Malformed }
+                let key = json.read_str(raw, mut r)?
+                json.skip(raw, mut r)
+                json.word(raw, mut r, ":")?
+                let (at, hit) = if keys.len() == 0 || keys[keys.len() - 1].cmp(key) is .Less { (keys.len(), false) } else { json.slot(keys, key) }
+                if hit && r.unique { fail .Duplicate }
+                let value = json.read_value(raw, mut r, depth + 1)?
+                if hit { vals[at] = value } else {
+                    keys.insert(at, key) ?? ()
+                    vals.insert(at, value) ?? ()
+                }
+                json.skip(raw, mut r)
+                if r.at >= raw.len() { fail .Malformed }
+                let next = raw[r.at]
+                r.at += 1
+                if next == '}' { break }
+                if next != ',' { fail .Malformed }
+            }
+            .Obj { keys, vals }
+        },
+        '[' => {
+            let items: Vec<J> = []
+            r.at += 1
+            json.skip(raw, mut r)
+            if r.at < raw.len() && raw[r.at] == ']' {
+                r.at += 1
+                return .List { items }
+            }
+            loop {
+                items.push(json.read_value(raw, mut r, depth + 1)?)
+                json.skip(raw, mut r)
+                if r.at >= raw.len() { fail .Malformed }
+                let next = raw[r.at]
+                r.at += 1
+                if next == ']' { break }
+                if next != ',' { fail .Malformed }
+            }
+            .List { items }
+        },
+        't' => {
+            json.word(raw, mut r, "true")?
+            json.b(true)
+        },
+        'f' => {
+            json.word(raw, mut r, "false")?
+            json.b(false)
+        },
+        'n' => {
+            json.word(raw, mut r, "null")?
+            .Null
+        },
+        _ => if c == '-' || (c >= '0' && c <= '9') { json.read_num(raw, mut r)? } else { fail .Malformed },
+    }
+}
+
+priv fn json.read_all(raw: [u8], unique: bool) -> J fails { json.Bad } {
+    let r = json.Reader { at: 0, unique }
+    let v = json.read_value(raw, mut r, 0)?
+    json.skip(raw, mut r)
+    if r.at != raw.len() { fail .Malformed }
+    v
+}
+
+/// Parses JSON the way serde_json does: a repeated key keeps the last value.
+pub fn json.parse(raw: [u8]) -> J fails { json.Bad } { json.read_all(raw, false)? }
+
+/// Parses JSON and refuses a repeated key.
+pub fn json.parse_unique(raw: [u8]) -> J fails { json.Bad } { json.read_all(raw, true)? }

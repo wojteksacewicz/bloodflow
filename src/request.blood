@@ -1,0 +1,135 @@
+namespace bloodflow
+
+pub const IMAGE_MODEL: str = "Nano Banana 3"
+pub const VIDEO_MODEL: str = "Omni 1.2 Flash"
+pub const VERSION: str = "0.6.51"
+
+pub const RATIOS_IMAGE: [str; 14] = ["9:16", "16:9", "1:1", "4:3", "3:4", "8:1", "4:1", "21:9", "3:2", "5:4", "1:8", "1:4", "2:3", "4:5"]
+pub const RATIOS_VIDEO: [str; 2] = ["9:16", "16:9"]
+pub const LEVELS: [str; 3] = ["low", "medium", "high"]
+pub const SIZES_IMAGE: [str; 2] = ["1K", "2K"]
+pub const SIZES_VIDEO: [str; 2] = ["360p", "720p"]
+
+pub fn has_ratio(video: bool, aspect: str) -> bool {
+    if video { words.one_of(aspect, RATIOS_VIDEO) } else { words.one_of(aspect, RATIOS_IMAGE) }
+}
+pub fn has_level(t: str) -> bool { words.one_of(t, LEVELS) }
+pub fn has_size(video: bool, size: str) -> bool {
+    if video { words.one_of(size, SIZES_VIDEO) } else { words.one_of(size, SIZES_IMAGE) }
+}
+pub fn is_mode(t: str) -> bool { t == "image" || t == "video" }
+
+pub fn security_stop(detail: str) -> bool {
+    detail.contains("PUBLIC_ERROR_UNUSUAL_ACTIVITY") || detail.contains("security challenge")
+}
+
+@derive(Copy, Eq) pub enum Mode { Headed, Headless }
+
+pub fn Mode.name(m: Mode) -> str { match m { .Headed => "headed", .Headless => "headless" } }
+
+pub fn Mode.configured() -> Mode needs { Sys } fails { Stop } {
+    match host.env("BLOODFLOW_BROWSER") {
+        .None => if std.os.linux() { .Headed } else { .Headless },
+        .Some(v) => if v == "headed" { .Headed } else if v == "headless" { .Headless } else {
+            fail fault.stop("BLOODFLOW_BROWSER must be headed or headless")
+        },
+    }
+}
+
+pub fn request.budget() -> Option<u64> needs { Sys } fails { Stop } {
+    let .Some(raw) = host.env("BLOODFLOW_VIDEO_BUDGET") else { return .None }
+    let digits: view str = if raw.starts_with("+") { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    let v: Option<u64> = try std.num.parse_u64(digits)
+    match v {
+        .Some(n) if n <= 4294967295 => .Some(n),
+        _ => fail Stop { kind: .Plain, chain: ["credit_guard: invalid BLOODFLOW_VIDEO_BUDGET", "invalid digit found in string"] },
+    }
+}
+
+pub fn request.credits(value: J, field: str) -> u64 fails { Stop } {
+    match value.uint() {
+        .Some(n) if n <= 4294967295 => n,
+        _ => fail fault.stop("credit_guard: invalid $field"),
+    }
+}
+
+priv fn request.video_limit(mut input: J) needs { Sys } fails { Stop } {
+    let ceiling = request.budget()?
+    let limit = match input.get("max_credits") {
+        .Some(v) => request.credits(v, "max_credits")?,
+        .None => ceiling ?? 0,
+    }
+    if ceiling is .Some(cap) {
+        fault.need(limit <= cap, "credit_guard: max_credits exceeds BLOODFLOW_VIDEO_BUDGET")?
+    }
+    input.set("max_credits", json.n(limit))
+}
+
+pub fn request.model(name: str) -> str {
+    let key = words.lower(name.trim())
+    if words.one_of(key, ["nano3", "nano-3", "nano banana 3"]) { return IMAGE_MODEL }
+    if words.one_of(key, ["omni", "omni-flash", "omni 1.2 flash"]) { return VIDEO_MODEL }
+    name.clone()
+}
+
+pub fn request.ensure_id(mut input: J) -> std.Uuid needs { Sys } fails { Stop } {
+    fault.need(input.is_obj(), "expected a JSON object")?
+    if !input.has("id") { input.set("id", json.id(host.uuid()?)) }
+    match input.id_at("id") {
+        .Some(id) if id != std.Uuid.nil() => id,
+        _ => fail fault.stop("invalid job id"),
+    }
+}
+
+pub fn request.missing(video: bool) -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    if !host.available("curl") { out.push("curl") }
+    if video && !host.available("ffprobe") { out.push("ffprobe") }
+    out
+}
+
+pub fn request.require_tools(video: bool) needs { Sys } fails { Stop } {
+    let absent = request.missing(video)
+    fault.need(absent.is_empty(), "missing required tools before submission: ${std.text.join(absent, ", ")}")?
+}
+
+priv fn request.destination(mut input: J) needs { Sys } fails { Stop } {
+    fault.need(input.is_obj(), "expected object")?
+    for key in ["out_file", "out_dir"] {
+        let .Some(raw) = input.remove(key) else { continue }
+        fault.need(!input.has("out"), "choose one of out, out_file or out_dir")?
+        let path = (raw.text() ?? "").to_owned()
+        fault.need(!path.is_empty(), "invalid output path")?
+        if key == "out_dir" {
+            fault.need(!host.try_exists(path)? || host.is_dir(path), "out_dir must be a directory")?
+            input.set("out", json.s("$path/"))
+        } else {
+            let named = host.extension(path).is_some() && !path.ends_with("/") && !path.ends_with("\\")
+            fault.need(!host.is_dir(path) && named, "out_file requires a filename with extension")?
+            input.set("out", json.s(path))
+        }
+    }
+}
+
+pub fn request.generation(kind: str, mut input: J) needs { Sys } fails { Stop } {
+    request.destination(mut input)?
+    if !input.has("project") {
+        if host.env("BLOODFLOW_PROJECT") is .Some(pin) { input.set("project", json.s(pin)) }
+    }
+    if kind == "video" { request.video_limit(mut input)? } else if input.get("max_credits") is .Some(v) {
+        let _ = request.credits(v, "max_credits")?
+    }
+}
+
+pub fn request.prepare(args: [str], mut input: J) needs { Sys } fails { Stop } {
+    if words.any(args, ["download|recover", "upscale *"]) { request.destination(mut input)? }
+    if words.like(args, "check|plan image|video") { request.generation(args[1], mut input)? }
+    else if words.like(args, "image|video") { request.generation(args[0], mut input)? }
+    else if words.like(args, "clip * *") || (words.like(args, "upscale *") && input.is_at("mode", "video") && words.lower(input.word("resolution")) == "4k") {
+        fault.need(input.is_obj(), "expected a job object")?
+        request.video_limit(mut input)?
+    }
+    if words.any(args, ["image|video|upload", "project create", "clip * run", "upscale run"]) {
+        let _ = request.ensure_id(mut input)?
+    }
+}

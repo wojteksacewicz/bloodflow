@@ -1,0 +1,100 @@
+/// Finds where Flow keeps the original of one known image or clip.
+namespace bloodflow
+
+pub struct catalog.Source { url: str, bytes: Option<u64> = .None }
+
+pub fn catalog.locate(mut b: Browser, mode: str, project: std.Uuid, asset: Asset) -> catalog.Source needs { Sys } fails { Stop } {
+    if mode == "video" { catalog.clip_source(mut b, project, asset)? } else { catalog.image_source(mut b, project, asset.media_id)? }
+}
+
+priv fn catalog.image_source(mut b: Browser, project: std.Uuid, media_id: std.Uuid) -> catalog.Source needs { Sys } fails { Stop } {
+    let start = host.now()
+    let visible = false
+    while host.since_ms(start) < 15000 {
+        let tiles = b.action("grid", json.of([("project", json.id(project))]))?.copy_at("tiles")
+        fault.need(tiles.is_list(), "missing grid")?
+        let found: Vec<str> = []
+        for tile in tiles.items() { if tile.is_at("0", media_id.text()) { found.push(tile.word("1")) } }
+        if !found.is_empty() {
+            visible = true
+            fault.need(found.len() == 1, "ambiguous Flow media")?
+            if media.original_image(found[0]) is .Some(url) { return catalog.Source { url } }
+        }
+        host.sleep_ms(150)
+    }
+    fault.need(!visible, "original image source unavailable for selected tile")?
+    fail fault.stop("image ID not visible on the project grid")
+}
+
+/// The version of a clip the project currently shows.
+priv fn catalog.current_version(text: str, media_id: std.Uuid) -> Option<std.Uuid> {
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("[") { continue }
+        let rows: Option<J> = try json.parse(line)
+        let found = rows ?? J.Null
+        for frame in found.items() {
+            if !frame.is_at("0", "wrb.fr") || !frame.is_at("1", "Zzl0ze") { continue }
+            let parsed: Option<J> = try json.parse(frame.word("2"))
+            let .Some(payload) = parsed else { return .None }
+            let items = payload.copy_at("1")
+            if !items.is_list() { return .None }
+            for item in items.items() { if item.id_at("0") == .Some(media_id) { return item.id_at("3.4") } }
+        }
+    }
+    .None
+}
+
+priv struct Version { workflow: std.Uuid, url: str, bytes: u64 }
+
+priv fn catalog.versions(frames: Vec<J>, project: std.Uuid, media_id: std.Uuid) -> Vec<Version> fails { Stop } {
+    let out: Vec<Version> = []
+    for frame in frames {
+        if !frame.is_at("1", "as29s") { continue }
+        fault.need(frame.is_text_at("2"), "missing clip record")?
+        let payload: J = json.parse(frame.word("2")) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("malformed clip record") }
+        for node in media.walk(payload) {
+            if !node.is_at("1", project.text()) || !node.is_at("2", media_id.text()) || node.uint_at("5.8.0") != .Some(3) { continue }
+            let .Some(workflow) = node.id_at("0") else { continue }
+            let url = node.word("7.0.8")
+            let bytes = node.uint_at("5.13") ?? 0
+            if url.starts_with("https://flow-content.google/video/") && bytes > 0 { out.push(Version { workflow, url, bytes }) }
+        }
+    }
+    out
+}
+
+pub fn catalog.clip_source(mut b: Browser, project: std.Uuid, asset: Asset) -> catalog.Source needs { Sys } fails { Stop } {
+    let _ = b.call("Network.enable", json.obj())?
+    let path = "/project/${project.text()}/edit/${asset.media_id.text()}"
+    let nav = b.call("Page.navigate", json.of([("url", json.s("https://flow.google.com$path"))]))?
+    fault.need(nav.null_at("errorText"), "cannot open clip")?
+    let start = host.now()
+    let wanted = asset.workflow_id
+    let versions: Vec<Version> = []
+    while host.since_ms(start) < 45000 {
+        b.await_reply(500)?
+        for reply in std.mem.take(mut b.responses) {
+            let body: J = if reply.status == 0 || reply.status == 403 { .Null } else { b.call("Network.getResponseBody", json.of([("requestId", json.s(reply.id))]))? }
+            let text = if body.true_at("base64Encoded") { "" } else { body.word("body") }
+            let ignored: J = .Null
+            let frames = diagnostics.inspect(text, reply.status, .None, InspectOptions { video: true }, mut ignored)?
+            if wanted.is_none() { wanted = catalog.current_version(text, asset.media_id) }
+            for v in move catalog.versions(frames, project, asset.media_id)? { versions.push(v) }
+        }
+        let source: Option<catalog.Source> = .None
+        for v in versions { if wanted == .Some(v.workflow) { source = .Some(catalog.Source { url: v.url.clone(), bytes: .Some(v.bytes) }) } }
+        if source.is_some() || host.since_ms(start) >= 2000 {
+            let state = b.eval("({origin:location.origin,path:location.pathname,challenge:(${browser.VISIBLE_CHALLENGE_JS})})")?
+            fault.need(!state.true_at("challenge"), "security challenge")?
+            fault.need(!state.is_at("origin", "https://accounts.google.com") && !state.is_at("path", "/about"), "owner login required")?
+            fault.need(state.is_at("origin", "https://flow.google.com") && state.is_at("path", path), "project or clip changed")?
+        }
+        if source is .Some(found) {
+            fault.need(asset.bytes.is_none() || found.bytes == asset.bytes, "clip size changed")?
+            let _ = b.call("Network.disable", json.obj())?
+            return found
+        }
+    }
+    fail fault.stop("no verified clip version and size in project")
+}

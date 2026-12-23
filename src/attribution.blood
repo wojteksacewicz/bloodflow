@@ -1,0 +1,222 @@
+/// Decides which media in Flow's replies belong to this one submission. Anything it cannot tie to
+/// the submission by ID is left out, never guessed.
+namespace bloodflow
+
+@derive(Eq, Copy)
+priv enum Evidence { AwaitingSubmit, MatchedReply, Identified }
+
+priv fn Evidence.name(e: Evidence) -> str {
+    match e { .AwaitingSubmit => "awaiting_submit", .MatchedReply => "matched_reply", .Identified => "identified" }
+}
+
+pub struct Capture {
+    project: std.Uuid,
+    prompt: str,
+    video: bool,
+    count: u64,
+    evidence: Evidence = .AwaitingSubmit,
+    excluded: Set<std.Uuid>,
+    named: Set<std.Uuid>,
+    submitted: Set<std.Uuid>,
+    known: Vec<Asset> = [],
+    ready: Set<std.Uuid>,
+    results: Vec<(std.Uuid, str)> = [],
+}
+
+priv fn capture.id(v: J, path: str) -> Option<std.Uuid> {
+    match v.id_at(path) { .Some(id) => if id == std.Uuid.nil() { .None } else { .Some(id) }, .None => .None }
+}
+
+/// The one original image a record links to, or nothing if it mentions other media or several images.
+priv fn capture.image_link(node: J, media_id: std.Uuid) -> Option<str> {
+    let source: Option<str> = .None
+    for row in media.walk(node) {
+        if capture.id(row, "0") is .Some(id) && id != media_id && capture.id(row, "1").is_some() && capture.id(row, "2").is_some() { return .None }
+        for item in row.items() {
+            if !item.is_text() { continue }
+            let .Some(link) = media.original_image((item.text() ?? "").to_owned()) else { continue }
+            if source is .Some(old) && old != link { return .None }
+            source = .Some(link)
+        }
+    }
+    source
+}
+
+pub fn Capture.new(j: Job, before: J) -> Capture fails { Stop } {
+    fault.need(before.copy_at("tiles").is_list(), "missing grid baseline")?
+    let excluded: Set<std.Uuid> = Set.new()
+    for tile in before.copy_at("tiles").items() { if capture.id(tile, "0") is .Some(id) { let _ = excluded.insert(id) } }
+    for id in j.ref_ids { let _ = excluded.insert(id) }
+    for id in j.frame_ids { let _ = excluded.insert(id) }
+    let _ = excluded.insert(j.project)
+    Capture {
+        project: j.project, prompt: j.prompt.clone(), video: j.duration.is_some(), count: j.count,
+        excluded, named: Set.new(), submitted: Set.new(), ready: Set.new(),
+    }
+}
+
+pub fn Capture.matched(c: Capture) -> bool { c.evidence != .AwaitingSubmit }
+pub fn Capture.metadata(c: Capture) -> Vec<Asset> { c.known.clone() }
+
+pub fn Capture.report(c: Capture, mut diag: J) {
+    let ids: Vec<J> = []
+    for a in c.known { ids.push(json.id(a.media_id)) }
+    diag.set("submit_seen", json.b(c.matched()))
+    diag.set("evidence", json.s(c.evidence.name()))
+    diag.set("media_ids", json.list(ids))
+}
+
+priv fn Capture.slot(c: Capture, id: std.Uuid) -> Option<u64> {
+    for i in 0..c.known.len() { if c.known[i].media_id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Capture.identify(mut c: Capture, media_id: std.Uuid, workflow: std.Uuid) -> bool fails { Stop } {
+    if c.excluded.contains(media_id) || c.excluded.contains(workflow) { return false }
+    match c.slot(media_id) {
+        .Some(i) => fault.need(c.known[i].workflow_id == .Some(workflow), "ambiguous Flow results")?,
+        .None => {
+            let at: u64 = 0
+            while at < c.known.len() && c.known[at].media_id < media_id { at += 1 }
+            c.known.insert(at, Asset { media_id, workflow_id: .Some(workflow) }) ?? ()
+        },
+    }
+    fault.need(c.known.len() <= c.count, "ambiguous Flow results")?
+    c.evidence = .Identified
+    true
+}
+
+priv fn Capture.has_result(c: Capture, id: std.Uuid) -> bool {
+    for (known, _) in c.results { if known == id { return true } }
+    false
+}
+
+priv fn Capture.save_link(mut c: Capture, id: std.Uuid, move url: str) {
+    let at: u64 = 0
+    while at < c.results.len() && c.results[at].0 < id { at += 1 }
+    if at < c.results.len() && c.results[at].0 == id {
+        c.results[at] = (id, url)
+        return
+    }
+    c.results.insert(at, (id, url)) ?? ()
+}
+
+/// Reads one reply's frames. `matched_rpc` is the submission this reply is known to answer.
+pub fn Capture.observe(mut c: Capture, frames: Vec<J>, matched_rpc: Option<str>) fails { Stop } {
+    for frame in frames {
+        if !frame.is_text_at("1") { continue }
+        let rpc = frame.word("1")
+        let submit = diagnostics.is_submit(frame)
+        if submit {
+            fault.need(matched_rpc == .Some(rpc.clone()) && !c.matched(), "ambiguous submit response")?
+            c.evidence = .MatchedReply
+        }
+        if !c.matched() || !frame.is_text_at("2") { continue }
+        let payload: J = json.parse(frame.word("2")) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("malformed Flow response") }
+        if rpc == "Z9cAtf" { c.note_submitted(payload) }
+        let nodes = media.walk(payload)
+        for node in nodes {
+            if c.video { c.observe_clip(node, submit)? }
+            else if rpc == "ogiZ0b" { c.observe_direct(node, nodes)? }
+            else if rpc == "Z9cAtf" || rpc == "iFxMud" { c.observe_image(node, rpc)? }
+        }
+    }
+}
+
+priv fn Capture.note_submitted(mut c: Capture, payload: J) {
+    for entry in payload.items() {
+        let pair = entry.copy_at("0")
+        if pair.is_list() && pair.len() == 2 && capture.id(pair, "1") == .Some(c.project) {
+            if capture.id(pair, "0") is .Some(id) && !c.excluded.contains(id) { let _ = c.submitted.insert(id) }
+        }
+        if entry.is_list() && entry.len() == 1 {
+            if capture.id(entry, "0") is .Some(id) && !c.excluded.contains(id) { let _ = c.named.insert(id) }
+        }
+    }
+}
+
+priv fn Capture.observe_clip(mut c: Capture, node: J, submit: bool) fails { Stop } {
+    if capture.id(node, "1") != .Some(c.project) || !node.copy_at("5").is_list() { return }
+    let .Some(id) = capture.id(node, "2") else { return }
+    let .Some(workflow) = capture.id(node, "0") else { return }
+    if submit { let _ = c.identify(id, workflow)? }
+    let .Some(i) = c.slot(id) else { return }
+    if c.known[i].workflow_id != .Some(workflow) || node.uint_at("5.8.0") != .Some(3) { return }
+    let _ = c.ready.insert(id)
+    if node.uint_at("5.13") is .Some(size) && size > 0 {
+        fault.need(c.known[i].bytes.is_none() || c.known[i].bytes == .Some(size), "clip size changed")?
+        c.known[i].bytes = .Some(size)
+    }
+    let url = node.word("7.0.8")
+    if url.starts_with("https://flow-content.google/video/") { c.save_link(id, url) }
+}
+
+priv fn Capture.observe_direct(mut c: Capture, node: J, nodes: Vec<view J>) fails { Stop } {
+    let .Some(id) = capture.id(node, "0") else { return }
+    let .Some(workflow) = capture.id(node, "2") else { return }
+    if !node.is_at("6.0.7", c.prompt) { return }
+    let owned = false
+    for w in nodes { if capture.id(w, "0") == .Some(workflow) && capture.id(w, "4") == .Some(c.project) { owned = true } }
+    if owned && c.identify(id, workflow)? {
+        if media.original_image(node.word("6.0.13")) is .Some(url) { c.save_link(id, url) }
+    }
+}
+
+priv fn Capture.observe_image(mut c: Capture, node: J, rpc: str) fails { Stop } {
+    let head = node.copy_at("0")
+    let ids = if head.is_list() && head.len() == 3 { head } else { json.list([node.copy_at("0"), node.copy_at("1"), node.copy_at("2")]) }
+    if capture.id(ids, "1") != .Some(c.project) { return }
+    let .Some(id) = capture.id(ids, "0") else { return }
+    let .Some(workflow) = capture.id(ids, "2") else { return }
+    if rpc == "Z9cAtf" { let _ = c.named.insert(workflow) }
+    else if !c.submitted.contains(id) && !c.named.contains(id) && !c.named.contains(workflow) { return }
+    let link = capture.image_link(node, id)
+    if rpc == "Z9cAtf" && link.is_none() { return }
+    if c.identify(id, workflow)? && link is .Some(url) { c.save_link(id, url) }
+}
+
+/// Whether every clip is identified but still has to be opened in the editor for its address.
+pub fn Capture.needs_editor(c: Capture, idle: bool) -> bool {
+    c.video && !c.complete() && c.known.len() == c.count && (idle || c.ready.len() == c.known.len())
+}
+
+pub fn Capture.recover_video(mut c: Capture, mut b: Browser) needs { Sys } fails { Stop } {
+    fault.need(c.needs_editor(true) && b.submit_requests == 1, "unconfirmed video submission")?
+    for asset in c.metadata() {
+        if c.has_result(asset.media_id) { continue }
+        let source = catalog.clip_source(mut b, c.project, asset)?
+        fault.need(b.submit_requests == 1, "ambiguous submit count, inspect Flow")?
+        if c.slot(asset.media_id) is .Some(i) { c.known[i].bytes = source.bytes }
+        c.save_link(asset.media_id, source.url)
+    }
+}
+
+pub fn Capture.complete(c: Capture) -> bool { c.results.len() == c.count }
+
+/// Takes addresses from the project grid, only for images already identified by ID.
+pub fn Capture.grid(mut c: Capture, ui: J) -> bool fails { Stop } {
+    if c.video || c.evidence != .Identified || ui.uint_at("pending") != .Some(0) || c.complete() { return false }
+    let tiles = ui.copy_at("tiles")
+    fault.need(tiles.is_list(), "grid unavailable")?
+    let added = false
+    for tile in tiles.items() {
+        let .Some(id) = capture.id(tile, "0") else { continue }
+        if c.slot(id).is_none() || c.has_result(id) { continue }
+        if media.original_image(tile.word("1")) is .Some(url) {
+            c.save_link(id, url)
+            added = true
+        }
+    }
+    added
+}
+
+/// The identified media with their addresses, in ID order.
+pub fn Capture.finish(c: Capture) -> Vec<(Asset, str)> fails { Stop } {
+    fault.need(!c.results.is_empty(), "no attributable result, inspect Flow")?
+    let out: Vec<(Asset, str)> = []
+    for (id, url) in c.results {
+        let i = fault.some(c.slot(id), "missing media identity")?
+        out.push((c.known[i], url.clone()))
+    }
+    out
+}

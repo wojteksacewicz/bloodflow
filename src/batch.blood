@@ -1,0 +1,1110 @@
+namespace bloodflow
+
+priv struct Queue {
+    id: std.Uuid, dir: str, data: J, rows: Vec<J>, done: u64 = 0, state: str = "ready", accepted: Vec<str> = []
+}
+
+priv fn batch.bytes(id: std.Uuid) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(id.hi)
+    b.push_u64_be(id.lo)
+    b
+}
+
+priv fn batch.uuid(b: [u8], at: u64) -> std.Uuid {
+    std.Uuid { hi: std.bytes.load_u64_be(b, at), lo: std.bytes.load_u64_be(b, at + 8) }
+}
+
+priv fn batch.row_id(id: std.Uuid, i: u64) -> std.Uuid {
+    let b = batch.bytes(id)
+    b.push_u64_be(i)
+    let h = std.crypto.Sha256.new()
+    h.update(b)
+    let x = batch.uuid(h.finish(), 0)
+    std.Uuid { hi: (x.hi & 0xffffffffffff0fff) | 0x8000, lo: (x.lo & std.uuid.LOW_BITS) | std.uuid.VARIANT }
+}
+
+priv fn batch.defaults(mut input: J) needs { Sys } fails { Stop } {
+    let id = request.ensure_id(mut input)?
+    let cap: Option<u64> = .None
+    if input.remove("per_video_credits") is .Some(v) {
+        cap = .Some(request.credits(v, "per_video_credits")?)
+        fault.need(cap != .Some(0), "credit_guard: per_video_credits must be positive")?
+    }
+    let jobs = input.copy_at("jobs")
+    fault.need(jobs.is_list(), "expected jobs")?
+    let rows: Vec<J> = []
+    let total: u64 = 0
+    for v in jobs.items() {
+        let row = v.to_owned()
+        let i = rows.len()
+        let mode = row.word("mode")
+        fault.need(is_mode(mode), "batch row ${i+1}.mode must be image or video")?
+        if mode == "video" && !row.has("max_credits") && cap is .Some(n) { row.set("max_credits", json.n(n)) }
+        fault.ctx(try request.generation(mode, mut row), "batch row ${i+1}")?
+        if !row.has("id") { row.set("id", json.id(batch.row_id(id, i))) }
+        if row.get("max_credits") is .Some(c) { total += request.credits(c, "max_credits")? }
+        fault.need(total <= 4294967295, "credit_guard: batch limit overflow")?
+        rows.push(row)
+    }
+    if total > 0 && request.budget()? is .Some(limit) {
+        fault.need(total <= limit, "credit_guard: row limits total $total, BLOODFLOW_VIDEO_BUDGET is $limit, set a smaller per_video_credits or individual max_credits")?
+    }
+    if input.get("max_credits") is .Some(c) { let _ = request.credits(c, "max_credits")? }
+    else { input.set("max_credits", json.n(total)) }
+    input.set("jobs", json.list(rows))
+}
+
+priv fn batch.parse(input: J) -> (Queue, Vec<J>) needs { Sys } fails { Stop } {
+    let h = std.crypto.Sha256.new()
+    h.update(host.cwd()?)
+    h.update([0])
+    h.update(input.encode())
+    let msg = "expected batch id, max_credits and jobs"
+    let id = fault.some(input.id_at("id"), msg)?
+    let limit = fault.some(input.uint_at("max_credits"), msg)?
+    let jobs = input.copy_at("jobs")
+    fault.need(input.len() == 3 && jobs.is_list() && limit <= 4294967295, msg)?
+    fault.need(id != std.Uuid.nil() && jobs.len() > 0, "nonempty batch and non-nil ID required")?
+    let rows: Vec<J> = []
+    let inputs: Vec<J> = []
+    let ids: std.SecureMap<str, bool> = fault.io(try std.SecureMap.new())?
+    ids.insert(id.text(), true)
+    let total: u64 = 0
+    for v in jobs.items() {
+        let row = v.to_owned()
+        let mode = fault.some(row.remove("mode"), "missing batch row mode")?
+        fault.need(is_mode((mode.text() ?? "").to_owned()), "expected image or video")?
+        let raw = fault.ctx(try job.batch_row(row), "batch row ${rows.len()+1}")?
+        let rid = fault.some(raw.id, "batch row requires a unique id UUID")?
+        fault.need(rid != std.Uuid.nil() && !ids.contains(rid.text()), "duplicate or nil batch row ID")?
+        ids.insert(rid.text(), true)
+        let cost = raw.max_credits
+        fault.need(!v.is_at("mode", "video") || cost > 0, "credit_guard: video row requires max_credits or per_video_credits")?
+        total += cost
+        fault.need(total <= 4294967295, "credit_guard: batch limit overflow")?
+        fault.need(total <= limit, "credit_guard: row limits total $total, batch max_credits is $limit, lower row limits")?
+        let project: J = if raw.project == std.Uuid.nil() { .Null } else { json.id(raw.project) }
+        rows.push(json.of([("id", json.id(rid)), ("mode", mode), ("max_credits", json.n(cost)), ("count", json.n(raw.count)), ("project", project)]))
+        inputs.push(row)
+    }
+    let data = json.of([
+        ("id", json.id(id)),
+        ("max_credits", json.n(limit)),
+        ("reserved_credits", json.n(total)),
+        ("fingerprint", json.s(words.hex(h.finish()))),
+        ("project", .Null),
+        ("digests", .Null),
+        ("jobs", json.list(rows.clone())),
+    ])
+    (Queue {id, dir: "${host.home()?}/batches/${id.text()}", data, rows}, inputs)
+}
+
+priv fn batch.key(path: str) -> str { if std.os.linux() { path.clone() } else { names.decompose(std.text.lower(path)) } }
+
+priv fn Queue.validate(mut q: Queue, inputs: Vec<J>) -> bool needs { Sys } fails { Stop } {
+    let browser = Mode.configured()?
+    let seen: std.SecureMap<str, str> = fault.io(try std.SecureMap.new())?
+    let paths: std.SecureMap<str, bool> = fault.io(try std.SecureMap.new())?
+    let initial = q.data.null_at("digests")
+    let snapshots = q.data.copy_at("digests")
+    fault.need(initial || (snapshots.is_list() && snapshots.len() == inputs.len()), "invalid reference snapshot")?
+    if initial {
+        for row in inputs {
+            if !row.has("project") {
+                q.data.set("project", json.id(project.previous()? ?? std.Uuid.nil()))
+                break
+            }
+        }
+    }
+    let digests: Vec<J> = []
+    let video = false
+    for i in 0..inputs.len() {
+        if i < q.done { digests.push(json.list([]))
+            continue }
+        let label = "batch row ${i+1}"
+        let mode = q.rows[i].word("mode")
+        if mode == "video" { video = true }
+        let (j, _): (Job, J) = fault.ctx(try job.parse(mode, inputs[i], browser), label)?
+        let validation: Result<Vec<str>, Stop> = try j.validate_files(mut seen)
+        let verified = fault.ctx(move validation, label)?
+        let actual = json.strs(verified)
+        fault.need(initial || snapshots.copy_at("$i") == actual, "$label reference content changed")?
+        digests.push(actual)
+        if j.bound() && j.project == std.Uuid.nil() {
+            let p = q.data.id_at("project") ?? std.Uuid.nil()
+            fault.need(p != std.Uuid.nil(), "$label requires a project")?
+            fault.ctx(try Job.validate_project(j, p), label)?
+        }
+        if j.out is .Some(path) {
+            let parent = output.parent(path)?
+            let d = parent.clone()
+            loop {
+                let key = batch.key(d)
+                fault.need(paths.get_cloned(key) != .Some(true), "$label output directory conflicts with a file")?
+                paths.insert(key, false)
+                if d == "/" || d.is_empty() { break }
+                d = host.parent(d)
+            }
+            if !output.is_directory(path) {
+                let file = host.join(parent, fault.some(host.file_name(path), "missing output name")?)
+                let targets: Vec<str> = if mode == "image" { output.image_targets(file) } else { [file] }
+                for t in targets {
+                    let k = batch.key(t)
+                    fault.need(!paths.contains(k), "duplicate batch output file or directory conflict at row ${i+1}")?
+                    paths.insert(k, true)
+                }
+            }
+        }
+    }
+    if initial { q.data.set("digests", json.list(digests)) }
+    video
+}
+
+priv fn batch.lock(path: str, runner: bool) -> std.os.Fd needs { Sys } fails { Stop } {
+    let fd = host.open_lock(path)?
+    if runner {
+        let held = try host.try_lock(fd)
+        if held is .Ok(true) { return move fd }
+        host.close(move fd)
+        let _ = fault.ctx(move held, "batch already running")?
+        fail fault.stop("batch already running: lock acquisition failed because the operation would block")
+    }
+    if (try host.lock(fd)) is .Err(e) { host.close(move fd)
+        fail e }
+    move fd
+}
+
+priv fn batch.busy(path: str, create: bool) -> bool needs { Sys } fails { Stop } {
+    if !create && !host.try_exists(path)? { return false }
+    let fd = if create { host.open_lock(path)? } else { host.open(path, .WriteOnlyNoFollow)? }
+    defer host.close(move fd)
+    !host.try_lock(fd)?
+}
+
+priv fn batch.active(id: std.Uuid) -> bool needs { Sys } fails { Stop } { batch.busy("${host.home()?}/${id.text()}/active", false)? }
+
+priv fn batch.owner(id: std.Uuid, ext: str) -> Option<std.Uuid> needs { Sys } fails { Stop } {
+    let root = "${host.home()?}/batches"
+    let path = "$root/${id.text()}.$ext"
+    let b = match (try host.read(path)) {
+        .Ok(v) => v,
+        .Err(e) => if e.is_missing_file() { return .None } else { fail e },
+    }
+    if ext == "queued" && b.len() > 16 && b.len() % 16 == 0 {
+        let ids: Vec<str> = []
+        for i in 0..(b.len()/16) { ids.push(batch.uuid(b, i * 16).text()) }
+        let owners = std.text.join(ids, ", ")
+        fail fault.stop("job ${id.text()} reserved by conflicting batches [$owners]")
+    }
+    fault.need(b.len() == 16, "invalid length: expected 16 bytes, found ${b.len()}")?
+    let owner = batch.uuid(b, 0)
+    if ext == "queued" && !host.try_exists("$root/${owner.text()}/queue.json")? { return .None }
+    .Some(owner)
+}
+
+pub fn batch.emergency_dir(id: std.Uuid) -> Option<str> needs { Sys } fails { Stop } {
+    let .Some(owner) = batch.owner(id, "claim")? else { return .None }
+    .Some("${host.home()?}/batches/${owner.text()}/${id.text()}")
+}
+
+priv fn batch.stamp(root: str) -> std.bytes.Bytes needs { Sys } fails { Stop } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(host.stat(root)?.modified.ns.to_u64())
+    b.push_u64_le(0)
+    b
+}
+
+priv fn batch.mark(root: str) needs { Sys } fails { Stop } {
+    let fd = host.open_lock("$root/indexed-v3")?
+    defer host.close(move fd)
+    fault.io(try std.sys.Fs.truncate(fd, 0))?
+    host.write_all(fd, batch.stamp(root)?)?
+    host.sync(fd)?
+    host.sync_dir(root)?
+}
+
+priv fn batch.same(path: str, b: [u8]) -> bool needs { Sys } {
+    let .Ok(old) = try host.read(path) else { return false }
+    let bytes: [u8] = old
+    bytes.eq(b)
+}
+
+priv fn batch.open(id: std.Uuid, create: bool) -> str needs { Sys } fails { Stop } {
+    let home = host.home()?
+    fault.need(host.is_private(home)?, "private home required")?
+    let root = "$home/batches"
+    let dir = "$root/${id.text()}"
+    if create {
+        let fd = batch.lock("$home/batch-index.lock", false)?
+        defer host.close(move fd)
+        let known = !host.try_exists(root)? || batch.same("$root/indexed-v3", batch.stamp(root)?)
+        host.make_dirs(dir)?
+        if known { batch.mark(root)? }
+    }
+    fault.need(host.is_dir(dir), "batch not found")?
+    dir
+}
+
+priv fn batch.metadata(dir: str) -> Queue needs { Sys } fails { Stop } {
+    let data = fault.ctx(try host.read_json("$dir/queue.json"), "batch not found")?
+    let msg = "invalid batch metadata"
+    let id = fault.some(data.id_at("id"), msg)?
+    let rows: Vec<J> = []
+    let jobs = data.copy_at("jobs")
+    fault.need(jobs.is_list() && data.is_text_at("fingerprint") && (data.null_at("project") || data.id_at("project").is_some()), msg)?
+    for k in ["max_credits", "reserved_credits"] { fault.need((data.uint_at(k) ?? 4294967296) <= 4294967295, msg)? }
+    if !data.null_at("digests") {
+        let digests = data.copy_at("digests")
+        fault.need(digests.is_list(), msg)?
+        for d in digests.items() { fault.need(job.texts(d).is_some(), msg)? }
+    }
+    for v in jobs.items() {
+        fault.need(v.id_at("id").is_some() && v.is_text_at("mode") && (v.uint_at("max_credits") ?? 4294967296) <= 4294967295 && (v.null_at("project") || v.id_at("project").is_some()) && (v.null_at("count") || (v.uint_at("count") ?? 256) < 256), msg)?
+        rows.push(v.to_owned())
+    }
+    Queue { id, data, rows, dir: dir.clone() }
+}
+
+priv fn Queue.load(mut q: Queue) needs { Sys } fails { Stop } {
+    let v = host.read_json("${q.dir}/checkpoint.json")?
+    let msg = "invalid batch checkpoint"
+    q.done = fault.some(v.uint_at("0"), msg)?
+    q.state = v.word("1")
+    if q.state == "paused" { q.state = "ready" }
+    fault.need(v.is_list() && (v.len() == 2 || v.len() == 3) && words.one_of(q.state, ["ready", "dispatching", "submitting", "submission_uncertain", "delivery_failed", "partial", "cancel_requested", "cancelled", "blocked", "refused", "complete"]) && q.done <= q.rows.len() && ((q.state == "complete") == (q.done == q.rows.len())), msg)?
+    q.accepted = []
+    if v.len() == 3 {
+        let ids = fault.some(job.texts(v.copy_at("2")), msg)?
+        for id in ids {
+            let found = false
+            for i in 0..q.done { if q.rows[i].is_at("id", id) { found = true } }
+            fault.need(found && !q.accepted.contains(id), "invalid partial acceptance checkpoint")?
+            q.accepted.push(id.clone())
+        }
+    }
+}
+
+priv fn Queue.save(q: Queue, previous: str) needs { Sys } fails { Stop } {
+    let v = json.list([json.n(q.done), json.s(q.state), json.strs(q.accepted)])
+    if words.one_of(q.state, ["cancelled", "cancel_requested"]) && !words.one_of(previous, ["cancelled", "cancel_requested"]) {
+        let fd = batch.lock("${host.home()?}/batch-index.lock", false)?
+        defer host.close(move fd)
+        host.write_over("${host.parent(q.dir)}/indexed-v3", [])?
+        storage.save(q.dir, "checkpoint.json", v)?
+    } else { storage.save(q.dir, "checkpoint.json", v)? }
+}
+
+priv fn Queue.current(q: Queue) -> std.Uuid {
+    if q.done >= q.rows.len() { return std.Uuid.nil() }
+    q.rows[q.done].id_at("id") ?? std.Uuid.nil()
+}
+
+priv fn Queue.running(q: Queue) -> bool needs { Sys } fails { Stop } { batch.busy("${q.dir}/runner", true)? }
+
+pub fn batch.default_project(id: std.Uuid) -> Option<std.Uuid> needs { Sys } fails { Stop } {
+    let q = batch.metadata(batch.open(id, false)?)?
+    let p = fault.some(q.data.id_at("project"), "missing batch project binding")?
+    if p == std.Uuid.nil() { .None } else { .Some(p) }
+}
+
+pub fn batch.is_automatic_single(id: std.Uuid) -> bool needs { Sys } fails { Stop } {
+    let q = batch.metadata(batch.open(id, false)?)?
+    q.rows.len() == 1 && q.rows[0].null_at("project") && batch.row_id(q.current(), 0) == id
+}
+
+pub fn batch.bind_project(id: std.Uuid, expected: std.Uuid, project: std.Uuid) needs { Sys } fails { Stop } {
+    let dir = batch.open(id, false)?
+    let fd = batch.lock("$dir/state.lock", false)?
+    defer host.close(move fd)
+    batch.dispatching(dir)?
+    let q = batch.metadata(dir)?
+    fault.need(q.data.id_at("project") == .Some(expected) && ((expected == std.Uuid.nil()) != (project == std.Uuid.nil())), "batch project already resolved")?
+    q.data.set("project", json.id(project))
+    storage.save(dir, "queue.json", q.data)?
+}
+
+priv fn batch.dispatching(dir: str) needs { Sys } fails { Stop } {
+    fault.need(host.read_json("$dir/checkpoint.json")?.is_at("1", "dispatching") && batch.busy("$dir/runner", true)?, "batch cancelled or no longer active")?
+}
+
+priv fn batch.check_claim(id: std.Uuid, owner: Option<std.Uuid>) needs { Sys } fails { Stop } {
+    fault.need(batch.owner(id, "claim")? == owner, "job ID reserved by another batch or missing claim")?
+}
+
+pub fn batch.available(id: std.Uuid, owner: Option<std.Uuid>) needs { Sys } fails { Stop } {
+    fault.need(batch.owner(id, "claim")?.is_none(), "job ID reserved by a batch")?
+    if batch.owner(id, "queued")? is .Some(other) { fault.need(owner == .Some(other), "job ID reserved by a batch")? }
+    fault.need(!host.try_exists("${host.home()?}/${id.text()}")?, "duplicate job id, use status")?
+}
+
+pub fn batch.ensure_owner(job_id: std.Uuid, batch_id: Option<std.Uuid>) needs { Sys } fails { Stop } {
+    batch.check_claim(job_id, batch_id)?
+    if batch.owner(job_id, "queued")? is .Some(other) { fault.need(batch_id == .Some(other), "job ID reserved by a batch")? }
+    if batch_id is .Some(id) { batch.dispatching(batch.open(id, false)?)? }
+}
+
+pub fn batch.reserve_dir(id: std.Uuid, owner: Option<std.Uuid>) -> str needs { Sys } fails { Stop } {
+    let root = host.home()?
+    let fd = batch.lock("$root/batch-index.lock", false)?
+    defer host.close(move fd)
+    batch.ensure_owner(id, owner)?
+    let dir = "$root/${id.text()}"
+    fault.ctx(try host.make_dir(dir), "could not reserve job id")?
+    host.sync_dir(root)?
+    dir
+}
+
+/// Serialize the pre-click checkpoint with cancellation under the batch state lock.
+pub fn batch.before_submit(job_id: std.Uuid, batch_id: Option<std.Uuid>) needs { Sys } fails { Stop } {
+    batch.check_claim(job_id, batch_id)?
+    let .Some(id) = batch_id else { return }
+    let dir = batch.open(id, false)?
+    let fd = batch.lock("$dir/state.lock", false)?
+    defer host.close(move fd)
+    let q = batch.metadata(dir)?
+    q.load()?
+    fault.need(q.running()?, "batch runner no longer active")?
+    fault.need(q.state == "dispatching" && q.current() == job_id, "batch cancelled or no longer active")?
+    q.state = "submitting"
+    q.save("dispatching")?
+}
+
+pub fn batch.migrate() needs { Sys } fails { Stop } {
+    let home = host.home()?
+    let root = "$home/batches"
+    if !host.is_dir(root) { return }
+    let fd = batch.lock("$home/batch-index.lock", false)?
+    defer host.close(move fd)
+    if batch.same("$root/indexed-v3", batch.stamp(root)?) { return }
+    let owners: std.SecureMap<str, Vec<std.Uuid>> = fault.io(try std.SecureMap.new())?
+    let cancelled: std.SecureMap<str, std.Uuid> = fault.io(try std.SecureMap.new())?
+    let queued: Vec<std.Uuid> = []
+    let damaged = ""
+    for e in host.list(root)? {
+        if e.name.ends_with(".queued") {
+            if json.parse_id(host.stem(e.name)) is .Some(id) { queued.push(id) }
+            continue
+        }
+        let .Some(id) = json.parse_id(e.name) else { continue }
+        let dir = "$root/${e.name}"
+        if !(e.kind is .Dir) || !host.try_exists("$dir/queue.json")? { continue }
+        let .Ok(q) = try batch.metadata(dir) else { damaged = id.text()
+            continue }
+        if q.id != id { damaged = id.text()
+            continue }
+        let stopped = (try q.load()).is_ok() && words.one_of(q.state, ["cancelled", "cancel_requested"])
+        for row in q.rows {
+            let rid = row.id_at("id") ?? std.Uuid.nil()
+            let key = rid.text()
+            if stopped && batch.owner(rid, "claim")? != .Some(id) { cancelled.insert(key, id)
+                continue }
+            let ids = owners.get_cloned(key) ?? []
+            ids.push(id)
+            owners.insert(key, ids)
+        }
+    }
+    for key in owners.keys() {
+        let ids = owners.get_cloned(key) ?? []
+        if batch.owner(json.parse_id(key) ?? std.Uuid.nil(), "claim")? is .Some(id) { ids.push(id) }
+        ids.sort()
+        let b = std.bytes.Bytes.new()
+        for i in 0..ids.len() {
+            if i == 0 || ids[i - 1] != ids[i] { b.push_bytes(batch.bytes(ids[i])) }
+        }
+        if !batch.same("$root/$key.queued", b) {
+            host.write_over("$root/migration.pending", b)?
+            host.rename("$root/migration.pending", "$root/$key.queued")?
+        }
+    }
+    fault.need(damaged.is_empty(), "cannot reserve IDs until damaged batch $damaged is repaired. Restore batches/$damaged/queue.json from backup. Status and cancellation remain available")?
+    for id in queued {
+        let key = id.text()
+        if owners.contains(key) || batch.owner(id, "claim")?.is_some() { continue }
+        let path = "$root/$key.queued"
+        if cancelled.get_cloned(key) is .Some(owner) && batch.same(path, batch.bytes(owner)) { host.rename(path, "$root/$key.cancelled")? }
+        else { host.remove(path)? }
+    }
+    batch.mark(root)?
+}
+
+priv fn Queue.available(q: Queue) needs { Sys } fails { Stop } {
+    for i in q.done..q.rows.len() {
+        let id = q.rows[i].id_at("id") ?? std.Uuid.nil()
+        fault.ctx(try batch.available(id, .Some(q.id)), "batch row ${i+1}.id")?
+    }
+}
+
+priv fn batch.unlink(path: str) needs { Sys } { let _ = (try host.remove(path)).is_ok() }
+
+priv fn Queue.reserve(q: Queue, first: bool) needs { Sys } fails { Stop } {
+    let fd = batch.lock("${host.home()?}/batch-index.lock", false)?
+    defer host.close(move fd)
+    let root = host.parent(q.dir)
+    let known = batch.same("$root/indexed-v3", batch.stamp(root)?)
+    if first {
+        q.available()?
+        host.write_over("$root/indexed-v3", [])?
+        let i: u64 = 0
+        while i < q.rows.len() {
+            let tmp = "${q.dir}/${host.uuid()?.text()}.pending"
+            host.write_new(tmp, batch.bytes(q.id))?
+            defer batch.unlink(tmp)
+            let end = i + 512
+            while i < end && i < q.rows.len() {
+                let rid = q.rows[i].word("id")
+                fault.ctx(try host.hard_link(tmp, "$root/$rid.queued"), "could not reserve batch row")?
+                i += 1
+            }
+        }
+        host.sync_dir(root)?
+        storage.save(q.dir, "queue.json", q.data)?
+    } else {
+        let rid = q.current()
+        fault.need(batch.owner(rid, "queued")? == .Some(q.id), "missing or mismatched batch reservation")?
+        let tmp = "$root/${rid.text()}.${host.uuid()?.text()}.pending"
+        host.write_new(tmp, batch.bytes(q.id))?
+        defer batch.unlink(tmp)
+        fault.ctx(try host.hard_link(tmp, "$root/${rid.text()}.claim"), "batch row already claimed")?
+    }
+    host.sync_dir(root)?
+    if known { batch.mark(root)? }
+}
+
+priv fn Queue.restore(mut q: Queue) needs { Sys } fails { Stop } {
+    let old = batch.metadata(q.dir)?
+    for k in ["id", "fingerprint", "max_credits", "reserved_credits"] {
+        fault.need(old.data.copy_at(k) == q.data.copy_at(k), "batch manifest changed")?
+    }
+    fault.need(old.rows.len() == q.rows.len(), "batch row count changed")?
+    for i in 0..q.rows.len() {
+        for k in ["id", "mode", "max_credits", "count", "project"] {
+            if old.rows[i].null_at("count") && words.one_of(k, ["count", "project"]) { continue }
+            fault.need(old.rows[i].copy_at(k) == q.rows[i].copy_at(k), "batch row changed")?
+        }
+    }
+    q.data.set("project", old.data.copy_at("project"))
+    q.data.set("digests", old.data.copy_at("digests"))
+    q.load()?
+}
+
+priv fn Queue.project(q: Queue, row: J) -> Option<std.Uuid> {
+    if row.id_at("project") is .Some(p) { return .Some(p) }
+    q.data.id_at("project")
+}
+
+pub fn batch.check_media(id: std.Uuid, mode: str, project: std.Uuid, count: u64) needs { Sys } fails { Stop } {
+    let .Some(owner) = batch.owner(id, "claim")? else { return }
+    let q = batch.metadata(batch.open(owner, false)?)?
+    for row in q.rows {
+        if row.id_at("id") != .Some(id) { continue }
+        fault.need(q.id == owner && row.is_at("mode", mode) && (q.project(row) ?? project) == project && (row.uint_at("count") ?? count) == count, "media catalog does not match batch row")?
+        return
+    }
+    fail fault.stop("missing batch row")
+}
+
+pub struct Generation { report: J = .Null, digest: J = .Null, warning: str = "generation_missing" }
+
+pub fn batch.generation(dir: str, id: std.Uuid) -> Generation needs { Sys } fails { Stop } {
+    let path = "$dir/status.json"
+    let backup = false
+    if batch.emergency_dir(id)? is .Some(folder) && host.is_file("$folder/status.json") {
+        path = "$folder/status.json"
+        backup = true
+    }
+    let bytes = match (try host.read(path)) {
+        .Ok(v) => v, .Err(e) => if e.is_missing_file() { return Generation {} } else { fail e },
+    }
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    let r: J = json.parse(bytes) catch { json.Bad.Malformed | json.Bad.Duplicate => .Null }
+    if r.word("state").is_empty() { r = .Null }
+    fault.need(!r.has("id") || r.is_at("id", id.text()), "invalid original receipt")?
+    fault.need(!backup || (r.is_at("id", id.text()) && r.true_at("status_write_failed")), "invalid emergency receipt")?
+    Generation { report: r.clone(), digest: json.s(words.hex(h.finish())), warning: if r.has("id") { "" } else { "generation_damaged" } }
+}
+
+priv fn batch.uncertain(id: std.Uuid, flag: str) -> J {
+    let r = json.of([("id", json.id(id)), ("state", json.s("submission_uncertain")), ("submitted", .Null), ("retry", json.b(false))])
+    r.set(flag, json.b(true))
+    r
+}
+
+priv fn batch.receipt(id: std.Uuid) -> J needs { Sys } fails { Stop } {
+    let dir = "${host.home()?}/${id.text()}"
+    let path = "$dir/delivery/status.json"
+    let exists = match (try host.try_exists(path)) { .Ok(b) => b, .Err(_) => true }
+    let g = batch.generation(dir, id)?
+    let r = g.report.clone()
+    if g.warning == "generation_damaged" && (!r.is_at("state", "submission_uncertain") || exists) { r = batch.uncertain(id, g.warning) }
+    if r.is_at("state", "partial") && !(try catalog.reconcile_partial(id, mut r)).is_ok() {
+        r.set("next", json.s("inspect_flow"))
+        r.set("retry", json.b(false))
+        r.set("catalog_damaged", json.b(true))
+    }
+    if security_stop(r.word("detail")) { r.set("code", json.s("flow_security_warning"))
+        r.set("next", json.s("inspect_flow")) }
+    if exists && !batch.active(id)? && (r.is_null() || words.one_of(r.word("state"), ["complete", "delivery_failed", "partial", "submission_uncertain", "remote_started", "download_pending"])) {
+        let d = match (try host.read_json(path)) { .Ok(v) => v, .Err(_) => J.Null }
+        if !d.has("generation_digest") || d.copy_at("generation_digest") != g.digest || !(try catalog.check_recovery(id, r, d)).is_ok() {
+            if r.is_null() { r = batch.uncertain(id, "generation_missing") }
+            r.set("delivery_damaged", json.b(true))
+            r.set("retry", json.b(false))
+            if !r.is_at("code", "flow_security_warning") { r.set("next", json.s("recover")) }
+            return r
+        }
+        if !g.warning.is_empty() { r = batch.uncertain(id, g.warning) }
+        else {
+            fault.need(r.is_at("id", id.text()), "invalid original receipt")?
+            let original = r.clone()
+            r.set("generation", original)
+            let state = r.copy_at("state")
+            r.set("generation_state", state)
+            r.set("state", d.copy_at("state"))
+            r.set("recovered", json.b(true))
+            for k in ["next", "detail", "code", "status_write_failed", "missing_ids", "missing", "delivered"] { let _ = r.remove(k) }
+            if r.is_at("state", "partial") { for k in ["requested", "delivered", "missing", "code"] { r.set(k, d.copy_at(k)) } }
+        }
+        for k in ["project", "files"] { r.set(k, d.copy_at(k)) }
+        r.set("delivery", d)
+    }
+    if r.true_at("status_write_failed") && !r.is_at("code", "flow_security_warning") {
+        r.set("code", json.s("status_write_failed"))
+        r.set("next", json.s("recover"))
+    }
+    if r.is_at("generation.code", "flow_security_warning") {
+        r.set("code", json.s("flow_security_warning"))
+        r.set("next", json.s("inspect_flow"))
+        r.set("retry", json.b(false))
+    }
+    r
+}
+
+priv fn Queue.verify(q: Queue, r: J) needs { Sys } fails { Stop } {
+    let row = q.rows[q.done].clone()
+    let id = q.current()
+    if (try catalog.verify_delivery(id, r, row.word("mode"), q.project(row), row.uint_at("count"))) is .Err(e) {
+        fail fault.report(json.of([("id", json.id(id)), ("batch_id", json.id(q.id)), ("code", json.s("delivery_verification_failed")), ("detail", json.s("could not verify delivery: ${e.full()}")), ("next", json.s("recover")), ("command", json.s("bloodflow recover")), ("stdin", json.of([("id", json.id(id))])), ("retry", json.b(false))]))
+    }
+}
+
+priv fn Queue.advance(mut q: Queue) fails { Stop } {
+    fault.need(words.one_of(q.state, ["submitting", "cancel_requested", "submission_uncertain", "delivery_failed", "partial"]), "batch row never reached submission")?
+    q.done += 1
+    q.state = if q.done == q.rows.len() { "complete" } else if q.state == "cancel_requested" { "cancelled" } else { "ready" }
+}
+
+priv fn Queue.settle(mut q: Queue, r: J) fails { Stop } {
+    fault.need(q.done < q.rows.len(), "invalid batch checkpoint")?
+    let state = ""
+    if r.is_at("id", q.current().text()) {
+        state = r.word("state")
+        if r.true_at("status_write_failed") && words.one_of(state, ["complete", "partial", "delivery_failed"]) {
+            q.state = if q.state == "cancel_requested" { "cancelled" } else { "delivery_failed" }
+            return
+        }
+        if r.true_at("catalog_damaged") { state = "delivery_failed" }
+    }
+    if words.one_of(state, ["delivery_failed", "partial", "refused"]) && words.one_of(q.state, ["submitting", "submission_uncertain", "cancel_requested"]) {
+        q.state = if q.state == "cancel_requested" { "cancelled" } else { state }
+    } else if state == "complete" { q.advance()? }
+    else if q.state == "dispatching" { q.state = "blocked" }
+    else if words.one_of(q.state, ["submitting", "submission_uncertain"]) { q.state = "submission_uncertain" }
+    else { fault.need(words.one_of(q.state, ["cancel_requested", "cancelled"]), "no current batch row")? }
+}
+
+priv fn Queue.resume(mut q: Queue) needs { Sys } fails { Stop } {
+    let id = q.current()
+    if q.state == "dispatching" || (q.state == "ready" && batch.owner(id, "claim")? == .Some(q.id)) { q.state = "blocked" }
+    else if words.one_of(q.state, ["submitting", "submission_uncertain", "cancel_requested"]) {
+        batch.check_claim(id, .Some(q.id))?
+        let r = batch.receipt(id)?
+        if q.state == "cancel_requested" && r.is_at("id", id.text()) && r.is_at("state", "preparing") && r.copy_at("submitted").boolean() == .Some(false) && !batch.active(id)? {
+            q.state = "cancelled"
+            return
+        }
+        if r.is_at("state", "complete") { q.verify(r)? }
+        q.settle(r)?
+    } else if words.one_of(q.state, ["delivery_failed", "partial"]) {
+        let r = batch.receipt(id)?
+        if r.true_at("recovered") || (q.state == "partial" && r.is_at("state", "delivery_failed")) {
+            batch.check_claim(id, .Some(q.id))?
+            if r.is_at("state", "complete") { q.verify(r)?
+                q.advance()? }
+            else if words.one_of(r.word("state"), ["partial", "delivery_failed"]) { q.state = r.word("state") }
+        }
+    }
+}
+
+priv fn Queue.saved(q: Queue, id: std.Uuid) -> J needs { Sys } {
+    if !(try batch.check_claim(id, .Some(q.id))).is_ok() { return .Null }
+    match (try batch.receipt(id)) { .Ok(v) => v, .Err(_) => .Null }
+}
+
+priv fn Queue.report(q: Queue, filter: Option<std.Uuid>) -> J needs { Sys } {
+    let rows: Vec<J> = []
+    let cancelled = words.one_of(q.state, ["cancelled", "cancel_requested"])
+    for i in 0..q.rows.len() {
+        let row = q.rows[i].clone()
+        let id = row.id_at("id") ?? std.Uuid.nil()
+        if filter.is_some() && filter != .Some(id) { continue }
+        let state = if cancelled { "cancelled" } else { "queued" }
+        if q.accepted.contains(id.text()) { state = "partial_accepted" }
+        else if i < q.done { state = "complete" }
+        else if i == q.done {
+            if q.state == "cancelled" {
+                let saved = q.saved(id).word("state")
+                if words.one_of(saved, ["partial", "delivery_failed", "refused", "complete"]) { state = saved }
+            } else if q.state == "cancel_requested" {
+                state = if (try batch.active(id)) is .Ok(true) { "submitting" } else { "submission_uncertain" }
+            } else if q.state != "ready" { state = q.state.clone() }
+        }
+        rows.push(json.of([("id", json.id(id)), ("mode", row.copy_at("mode")), ("max_credits", row.copy_at("max_credits")), ("state", json.s(state))]))
+    }
+    let project = q.data.id_at("project") ?? std.Uuid.nil()
+    json.of([
+        ("id", json.id(q.id)),
+        ("current_job", if q.done < q.rows.len() { json.id(q.current()) } else { .Null }),
+        ("default_project", if project == std.Uuid.nil() { .Null } else { json.id(project) }),
+        ("state", json.s(q.state)),
+        ("completed", json.n(q.done)),
+        ("jobs", json.list(rows)),
+        ("total", json.n(q.rows.len())),
+        ("max_credits", q.data.copy_at("max_credits")),
+        ("reserved_credits", q.data.copy_at("reserved_credits")),
+        ("retry", json.b(false)),
+    ])
+}
+
+priv fn Queue.next(q: Queue, mut r: J) {
+    if q.state == "delivery_failed" { r.set("next", json.s("recover")) }
+    if q.state == "partial" { r.set("next", json.s("accept_partial_or_cancel")) }
+}
+
+priv fn batch.status(dir: str, filter: Option<std.Uuid>, progress: bool) -> J needs { Sys } fails { Stop } {
+    let q = batch.metadata(dir)?
+    q.load()?
+    let running = q.running()?
+    if !progress && !running && (try q.resume()) is .Err(e) {
+        let r = q.report(filter)
+        r.set("runner_active", json.b(false))
+        r.set("code", json.s("row_verification_failed"))
+        r.set("warning", json.s(e.full()))
+        if q.done < q.rows.len() {
+            r.set("job_id", json.id(q.current()))
+            r.set("next", json.s("recover"))
+            r.set("command", json.s("bloodflow recover"))
+            r.set("stdin", json.of([("id", json.id(q.current()))]))
+        }
+        return r
+    }
+    let r = q.report(filter)
+    if q.state == "blocked" && host.try_exists("$dir/failure.json")? {
+        let f = host.read_json("$dir/failure.json")?
+        if f.true_at("status_write_failed") {
+            r.set("code", json.s("status_write_failed"))
+            for k in ["project", "next"] { r.set(k, f.copy_at(k)) }
+        }
+        if f.is_at("code", "flow_security_warning") { r.set("code", json.s("flow_security_warning")) }
+        r.set("failure", f)
+    }
+    q.next(mut r)
+    for n in 0..2 {
+        if q.done < n || q.done - n >= q.rows.len() { continue }
+        let id = q.rows[q.done - n].id_at("id") ?? std.Uuid.nil()
+        let v = q.saved(id)
+        if v.true_at("status_write_failed") {
+            r.set("status_write_failed", json.b(true))
+            r.set("code", json.s("status_write_failed"))
+            r.set("next", json.s("recover"))
+            if !progress { catalog.check_paths(id, mut v)
+                r.set("result", v.clone()) }
+        }
+        if v.is_at("code", "flow_security_warning") {
+            r.set("code", json.s("flow_security_warning"))
+            r.set("warning_job_id", json.id(id))
+            r.set("next", json.s("inspect_flow"))
+            break
+        }
+    }
+    if !running && q.state == "ready" && r.null_at("next") {
+        r.set("next", json.s("resume_batch"))
+        r.set("command", json.s("bloodflow batch run"))
+        r.set("detail", json.s("rows remain queued, rerun batch run with this batch id and the original jobs"))
+    }
+    r.set("runner_active", json.b(running))
+    r
+}
+
+pub fn batch.job_status(id: std.Uuid, progress: bool) -> J needs { Sys } fails { Stop } {
+    let r = batch.receipt(id)?
+    if !r.is_null() {
+        if progress {
+            for k in r.keys() {
+                if !words.one_of(k, ["id", "state", "submitted", "code", "next", "retry", "delivered", "requested", "missing", "status_write_failed", "delivery_damaged", "generation_missing", "generation_damaged"]) { let _ = r.remove(k) }
+            }
+            r.set("progress_only", json.b(true))
+        } else if r.copy_at("files").is_list() { catalog.check_paths(id, mut r) }
+        if words.one_of(r.word("state"), ["preparing", "submission_uncertain", "remote_started", "download_pending"]) {
+            let active = batch.active(id)?
+            let next = if active { "wait" } else if r.true_at("delivery_damaged") && !r.is_at("code", "flow_security_warning") { "recover" } else { "inspect_flow" }
+            r.set("active", json.b(active))
+            r.set("next", json.s(next))
+        }
+        return r
+    }
+    let claim = batch.owner(id, "claim")?
+    let queued = batch.owner(id, "queued")?
+    if claim.is_none() && queued.is_none() {
+        let _ = (try batch.migrate()).is_ok()
+        queued = batch.owner(id, "queued")?
+        if queued.is_none() && (try batch.owner(id, "cancelled")) is .Ok(v) { queued = v }
+    }
+    let owner = claim ?? (queued ?? batch.row_id(id, 0))
+    let dir = fault.ctx(try batch.open(owner, false), "job not found")?
+    let b = batch.status(dir, .Some(id), progress)?
+    let row = b.copy_at("jobs.0")
+    fault.need(row.is_obj(), "job not found")?
+    if progress { row.set("progress_only", json.b(true)) }
+    row.set("batch_id", json.id(owner))
+    row.set("batch_state", b.copy_at("state"))
+    if row.is_at("state", "queued") && !b.true_at("runner_active") {
+        if b.is_at("state", "ready") { row.set("next", json.s("resume_batch"))
+            row.set("command", json.s("bloodflow batch run")) }
+        else {
+            if !b.is_at("current_job", id.text()) { row.set("blocked_by", b.copy_at("current_job")) }
+            row.set("next", json.s("inspect_batch"))
+            row.set("command", json.s("bloodflow batch status ${owner.text()}"))
+        }
+    }
+    if b.true_at("runner_active") && words.one_of(row.word("state"), ["dispatching", "queued", "submitting"]) {
+        row.set("active", json.b(true))
+        row.set("next", json.s("wait"))
+    }
+    row.set("runner_active", b.copy_at("runner_active"))
+    row.set("retry", json.b(false))
+    if b.is_at("failure.id", id.text()) {
+        row.set("failure", b.copy_at("failure"))
+        row.set("next", b.copy_at("failure.next"))
+        row.set("state", json.s("failed_before_submit"))
+        row.set("submitted", json.b(false))
+    }
+    row
+}
+
+priv fn batch.change(dir: str, action: str, id: std.Uuid) -> J needs { Sys } fails { Stop } {
+    let q = batch.metadata(dir)?
+    let fd = batch.lock("$dir/state.lock", false)?
+    defer host.close(move fd)
+    q.load()?
+    let previous = q.state.clone()
+    if action == "accept-partial" {
+        q.resume()?
+        fault.need(q.state == "partial", "no partial row to accept")?
+        let rid = q.current()
+        batch.check_claim(rid, .Some(q.id))?
+        let r = batch.receipt(rid)?
+        fault.need(!r.is_null(), "missing partial receipt")?
+        fault.need(r.is_at("state", "partial"), "no partial receipt")?
+        q.verify(r)?
+        q.accepted.push(rid.text())
+        q.advance()?
+    } else if action == "cancel" {
+        if words.one_of(q.state, ["ready", "dispatching", "blocked", "refused", "partial", "delivery_failed"]) { q.state = "cancelled" }
+        else if words.one_of(q.state, ["submitting", "submission_uncertain"]) { q.state = "cancel_requested" }
+    } else if ((action == "refresh" && q.state == "cancel_requested") || (action == "recover" && id == q.current() && words.one_of(q.state, ["partial", "delivery_failed", "submitting", "submission_uncertain", "cancel_requested"]))) && !q.running()? && !batch.active(q.current())? { q.resume()? }
+    q.save(previous)?
+    q.report(.None)
+}
+
+pub fn batch.recovered(id: std.Uuid) needs { Sys } fails { Stop } {
+    if batch.owner(id, "claim")? is .Some(owner) { let _ = batch.change(batch.open(owner, false)?, "recover", id)? }
+}
+
+priv fn Queue.failure(q: Queue, id: std.Uuid, r: J) needs { Sys } fails { Stop } {
+    if r.true_at("status_write_failed") && r.is_text_at("creation_id") {
+        storage.save(q.dir, "failure.json", json.of([
+            ("id", json.id(id)),
+            ("project", r.copy_at("project")),
+            ("creation_id", r.copy_at("creation_id")),
+            ("code", json.s("status_write_failed")),
+            ("status_write_failed", json.b(true)),
+            ("submitted", json.b(false)),
+            ("detail", json.s("project created, receipt write failed")),
+            ("next", json.s("use_existing_project")),
+            ("retry", json.b(false)),
+        ]))?
+        return
+    }
+    let (reason, next) = match r.word("code") {
+        "login_required" => ("login required", "bloodflow login"),
+        "credit_guard" => ("credit limit or quote rejected", "check video budget and quote"),
+        "flow_security_warning" => ("Flow security warning", "inspect Flow"),
+        "invalid_request" => ("invalid request", "check batch plan and project"),
+        "project_unavailable" => ("project unavailable", "bloodflow projects"),
+        _ => if r.word("detail").contains("Chrome not found") { ("Chrome not found", "set BLOODFLOW_CHROME to the browser executable") } else { ("pre-submit check failed", "bloodflow doctor") },
+    }
+    storage.save(q.dir, "failure.json", json.of([
+        ("id", json.id(id)),
+        ("code", r.copy_at("code")),
+        ("detail", json.s(reason)),
+        ("next", json.s(next)),
+        ("submitted", json.b(false)),
+    ]))?
+}
+
+priv fn Queue.init(mut q: Queue, inputs: Vec<J>) needs { Sys } fails { Stop } {
+    let fd = batch.lock("${q.dir}/state.lock", false)?
+    defer host.close(move fd)
+    let first = !host.try_exists("${q.dir}/queue.json")?
+    if !first { q.restore()? }
+    let upgrade = q.data.null_at("digests")
+    let previous = q.state.clone()
+    q.resume()?
+    if q.state == "ready" {
+        let video = q.validate(inputs)?
+        request.require_tools(video)?
+        if !first { q.available()? }
+    }
+    q.save(previous)?
+    if first { q.reserve(true)? }
+    else if upgrade && !q.data.null_at("digests") { storage.save(q.dir, "queue.json", q.data)? }
+}
+
+priv fn Queue.claim(mut q: Queue) -> bool needs { Sys } fails { Stop } {
+    let fd = batch.lock("${q.dir}/state.lock", false)?
+    defer host.close(move fd)
+    q.load()?
+    if words.one_of(q.state, ["complete", "cancelled"]) { q.save(q.state)?
+        return false }
+    fault.need(q.state == "ready", "batch cannot dispatch from its current state")?
+    q.state = if (try q.reserve(false)).is_ok() { "dispatching" } else { "blocked" }
+    q.save("ready")?
+    q.state == "dispatching"
+}
+
+priv fn Queue.finish(mut q: Queue, r: J, error: J) needs { Sys } fails { Stop } {
+    let fd = batch.lock("${q.dir}/state.lock", false)?
+    defer host.close(move fd)
+    q.load()?
+    let previous = q.state.clone()
+    if !error.is_null() && q.state == "dispatching" { q.failure(q.current(), error)? }
+    q.settle(r)?
+    q.save(previous)?
+}
+
+priv fn Queue.stopped(q: Queue, initial: bool) -> Stop needs { Sys } fails { Stop } {
+    let r = q.report(.None)
+    q.next(mut r)
+    let detail = match q.state {
+        "partial" => "fewer results than requested, inspect files then use batch accept-partial or cancel",
+        "delivery_failed" => "recover the failed row by job id, then rerun batch run with this batch id to continue",
+        "refused" => "Flow refused this row, inspect job status",
+        "blocked" => {
+            r = batch.status(q.dir, .None, false)?
+            if initial { r.set("runner_active", json.b(false))
+                "batch blocked, inspect failure or row status" } else { "row failed before submission, inspect failure" }
+        },
+        _ => if initial { "batch blocked, inspect job status before proceeding" } else { "batch row did not complete, inspect job status" },
+    }
+    r.set("detail", json.s(detail))
+    fault.report(r)
+}
+
+priv fn Queue.execute(mut q: Queue, inputs: Vec<J>, mut notify: bool) -> J needs { Sys } fails { Stop } {
+    q.dir = batch.open(q.id, true)?
+    let runner = batch.lock("${q.dir}/runner", true)?
+    defer host.close(move runner)
+    q.init(inputs)?
+    if words.one_of(q.state, ["complete", "cancelled"]) { return q.report(.None) }
+    if q.state != "ready" { fail q.stopped(true)? }
+    if notify {
+        notify = false
+        fault.io(try app.print(q.report(.None)))?
+    }
+    while q.claim()? {
+        let i = q.done
+        let digests = fault.some(job.texts(q.data.copy_at("digests.$i")), "missing reference snapshot")?
+        let r: J = .Null
+        let err: J = .Null
+        let challenge = false
+        match (try dispatch.row(q.rows[i].word("mode"), inputs[i].clone(), q.id, digests)) {
+            .Ok(v) => r = v,
+            .Err(e) => {
+                if e.report_of() is .Some(v) { r = v.to_owned() }
+                challenge = security_stop(e.full())
+                err = app.response(Result<J, Stop>.Err(e))
+            },
+        }
+        if (try q.finish(r, err)) is .Err(e) {
+            if r.is_null() { fail e }
+            let code = if r.is_at("code", "flow_security_warning") { "flow_security_warning" } else { "status_write_failed" }
+            fail fault.report(json.of([
+                ("id", r.copy_at("id")),
+                ("batch_id", json.id(q.id)),
+                ("result", r),
+                ("status_write_failed", json.b(true)),
+                ("retry", json.b(false)),
+                ("detail", json.s("could not save batch progress, keep this result and do not resubmit")),
+                ("code", json.s(code)),
+            ]))
+        }
+        if r.is_at("code", "worker_response_lost") {
+            let b = q.report(.None)
+            for k in r.keys() { b.set(k, r.copy_at(k)) }
+            b.set("batch_id", json.id(q.id))
+            fail fault.report(b)
+        }
+        if challenge || r.is_at("code", "flow_security_warning") {
+            let b = batch.status(q.dir, .None, false)?
+            b.set("code", json.s("flow_security_warning"))
+            b.set("detail", json.s("Flow security challenge, inspect job status"))
+            fail fault.report(b)
+        }
+        if r.true_at("status_write_failed") {
+            let b = q.report(.None)
+            b.set("result", r)
+            b.set("status_write_failed", json.b(true))
+            b.set("code", json.s("status_write_failed"))
+            b.set("detail", json.s("could not save job status, keep this result and do not resubmit"))
+            fail fault.report(b)
+        }
+        if words.one_of(q.state, ["partial", "delivery_failed"]) && r.is_at("state", "partial") {
+            let b = q.report(.None)
+            b.set("partial", r)
+            b.set("next", json.s("accept_partial_or_cancel"))
+            b.set("detail", json.s("partial result, inspect files then use batch accept-partial or cancel"))
+            fail fault.report(b)
+        }
+        if q.state == "cancelled" { return q.report(.None) }
+        if !words.one_of(q.state, ["ready", "complete"]) { fail q.stopped(false)? }
+        if q.done < q.rows.len() { host.sleep_ms(500 + host.uuid()?.lo % 1001) }
+    }
+    let b = q.report(.None)
+    if q.state == "blocked" { b.set("detail", json.s("batch row reservation failed"))
+        fail fault.report(b) }
+    b
+}
+
+priv fn batch.child(id: str, mut notify: bool) -> J needs { Sys } fails { Stop } {
+    let raw = std.bytes.Bytes.new()
+    while fault.io(try std.sys.Stdio.read_in(mut raw))? > 0 { fault.need(raw.len() <= 8388608, "normalized batch exceeds 8 MiB, split the batch")? }
+    let input: J = json.parse(raw) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("invalid JSON") }
+    let (q, inputs) = batch.parse(input)?
+    fault.need(q.id.text() == id, "batch ID mismatch")?
+    q.execute(inputs, mut notify)?
+}
+
+pub fn batch.background(id: str) -> J needs { Sys } fails { Stop } {
+    let notify = true
+    let result = try batch.child(id, mut notify)
+    if notify { fault.io(try app.print(app.response(move result)))? }
+    .Null
+}
+
+priv fn batch.exchange(mut child: std.sys.IoChild, payload: [u8]) -> J needs { Sys } fails { Stop } {
+    fault.io(try child.write_all(payload))?
+    child.close_stdin()
+    let start = host.now()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let elapsed = host.now() - start
+        fault.need(elapsed < 30 * host.SECOND, "launch timeout")?
+        if fault.io(try child.read_stdout_within(mut out, 30 * host.SECOND - elapsed))? == 0 || (out.len() > 0 && out.view_of()[out.len() - 1] == '\n') { break }
+    }
+    json.parse(out) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("invalid batch response") }
+}
+
+priv fn batch.start(input: J) -> J needs { Sys } fails { Stop } {
+    let payload = input.encode()
+    fault.need(payload.len() <= 8388608, "normalized batch exceeds 8 MiB, split the batch")?
+    let id = fault.some(input.id_at("id"), "batch requires an ID")?
+    let cmd = std.sys.command(host.self_path()?)
+    std.sys.arg(mut cmd, "__batch")
+    std.sys.arg(mut cmd, id.text())
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true}) catch { std.sys.IoError {kind, ..} => fail fault.errno(fault.code_of(kind)) }
+    let answer = try batch.exchange(mut child, payload)
+    let detached = std.sys.IoChild.detach(move child)
+    match move detached { .Ok(_) => (), .Err(e) => { let std.sys.IoDetachError {child: lost, error: _} = move e
+        std.sys.IoChild.abort(move lost) } }
+    let .Ok(reply) = answer else {
+        fail fault.report(json.of([
+            ("id", json.id(id)),
+            ("batch_id", json.id(id)),
+            ("code", json.s("launch_uncertain")),
+            ("detail", json.s("batch launch uncertain, check batch status")),
+            ("command", json.s("bloodflow batch status ${id.text()}")),
+            ("retry", json.b(false)),
+        ]))
+    }
+    if reply.is_text_at("detail") { reply.set("batch_id", json.id(id))
+        fail fault.report(reply) }
+    reply
+}
+
+pub fn batch.single(kind: str, move input: J) -> J needs { Sys } fails { Stop } {
+    fault.need(!input.has("mode"), "unexpected mode")?
+    input.set("mode", json.s(kind))
+    let id = request.ensure_id(mut input)?
+    let bid = batch.row_id(id, 0)
+    let manifest = json.of([("id", json.id(bid)), ("jobs", json.list([input]))])
+    batch.defaults(mut manifest)?
+    let cmd = "bloodflow status ${id.text()}"
+    match (try batch.start(manifest)) {
+        .Ok(v) => json.of([
+            ("id", json.id(id)),
+            ("batch_id", v.copy_at("id")),
+            ("state", v.copy_at("state")),
+            ("command", json.s(cmd)),
+            ("retry", json.b(false)),
+        ]),
+        .Err(e) => {
+            let r = app.response(Result<J, Stop>.Err(e))
+            r.set("id", json.id(id))
+            r.set("batch_id", json.id(bid))
+            r.set("command", json.s(cmd))
+            fail fault.report(r)
+        },
+    }
+}
+
+pub fn batch.run(args: [str], move input: J) -> J needs { Sys } fails { Stop } {
+    if words.like(args, "batch plan|run|start") {
+        batch.defaults(mut input)?
+        if args[1] == "start" { return batch.start(input)? }
+        let (q, inputs) = batch.parse(input)?
+        if args[1] == "run" { let notify = false
+            return q.execute(inputs, mut notify)? }
+        if host.try_exists("${q.dir}/queue.json")? {
+            let _ = batch.open(q.id, false)?
+            q.restore()?
+            if !q.running()? { q.resume()? }
+            fault.need(words.one_of(q.state, ["ready", "complete"]), "batch not ready, inspect batch status")?
+        }
+        q.available()?
+        let missing = request.missing(q.validate(inputs)?)
+        let r = q.report(.None)
+        r.set("missing_requirements", json.strs(missing))
+        r.set("requires_live_check", json.b(true))
+        r.set("validated", json.b(missing.is_empty()))
+        r.set("state", json.s("planned"))
+        r.set("submitted", json.b(false))
+        return r
+    }
+    fault.need(words.like(args, "batch status|accept-partial|cancel *"), "expected batch plan, run, start, status ID, accept-partial ID or cancel ID")?
+    let id = storage.uuid(args[2])?
+    let dir = batch.open(id, false)?
+    if args[1] == "status" { return batch.status(dir, .None, false)? }
+    if args[1] == "accept-partial" {
+        let fd = batch.lock("$dir/runner", true)?
+        defer host.close(move fd)
+        return batch.change(dir, args[1], id)?
+    }
+    let r = batch.change(dir, "cancel", id)?
+    if r.is_at("state", "cancel_requested") {
+        if (try batch.change(dir, "refresh", id)) is .Ok(v) { return v }
+        r.set("warning", json.s("cancellation recorded, could not verify current row"))
+    }
+    r
+}

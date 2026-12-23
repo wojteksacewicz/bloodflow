@@ -1,0 +1,210 @@
+/// Reads Flow's RPC replies for refusals and warnings without keeping anything private from them.
+namespace bloodflow
+
+const diagnostics.UNUSUAL: str = "PUBLIC_ERROR_UNUSUAL_ACTIVITY"
+const diagnostics.ERROR_INFO: str = "type.googleapis.com/google.rpc.ErrorInfo"
+
+pub fn diagnostics.operation(rpc: str) -> str {
+    match rpc {
+        "ogiZ0b" | "Z9cAtf" => "image_submit",
+        "iFxMud" => "image_status",
+        "maseQ" => "image_upload",
+        "fZytfe" | "jIps6" | "YhhmEf" | "eb1hJf" | "MZZa6b" | "nprQif" => "video_submit",
+        "jwpduf" | "as29s" => "video_status",
+        _ => "",
+    }
+}
+
+pub fn diagnostics.is_submit_rpc(rpc: str) -> bool { diagnostics.operation(rpc).ends_with("_submit") }
+
+pub fn diagnostics.matches_mode(op: str, video: bool) -> bool { op.starts_with(if video { "video" } else { "image" }) }
+
+priv fn diagnostics.rpc_of(frame: J) -> str { frame.word("1") }
+
+pub fn diagnostics.is_submit(frame: J) -> bool { diagnostics.is_submit_rpc(diagnostics.rpc_of(frame)) }
+
+priv fn diagnostics.unusual(v: J) -> bool {
+    match v {
+        .List { items } => {
+            for x in items { if diagnostics.unusual(x) { return true } }
+            false
+        },
+        .Obj { vals, .. } => {
+            for x in vals { if diagnostics.unusual(x) { return true } }
+            false
+        },
+        .Str { v: t } => t == diagnostics.UNUSUAL,
+        _ => false,
+    }
+}
+
+priv fn diagnostics.security(frame: J) -> bool {
+    if diagnostics.unusual(frame) { return true }
+    let .Some(body) = frame.text_at("2") else { return false }
+    if !body.contains(diagnostics.UNUSUAL) { return false }
+    let inner: Option<J> = try json.parse(body)
+    match inner { .Some(v) => diagnostics.unusual(v), .None => true }
+}
+
+priv fn diagnostics.reason(details: J) -> str {
+    for e in details.items() {
+        if !e.is_at("0", diagnostics.ERROR_INFO) { continue }
+        let name: str = e.word("1.0")
+        match name {
+            "PUBLIC_ERROR_UNUSUAL_ACTIVITY" => return name,
+            "PUBLIC_ERROR_MODEL_ACCESS_DENIED" => return "model_access_denied",
+            "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED" | "PUBLIC_ERROR_PER_MODEL_DAILY_QUOTA_REACHED_UPGRADEABLE" => return "model_daily_quota",
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn diagnostics.http_issue(http: u64, reason: str) -> J {
+    json.of([("operation", json.s("unknown")), ("http_status", json.n(http)), ("refused", json.b(false)), ("reason", json.s(reason))])
+}
+
+@derive(Copy) pub struct InspectOptions { video: bool = false, prior: bool = false }
+
+/// The `wrb.fr` frames of one reply that belong to this mode. `issue` gets a redacted description
+/// of anything wrong, and is left alone when nothing is.
+pub fn diagnostics.inspect(text: str, http: u64, request_rpc: Option<str>, opts: InspectOptions, mut issue: J) -> Vec<J> fails { Stop } {
+    let video = opts.video
+    let prior = opts.prior
+    let frames: Vec<J> = []
+    let malformed = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("[") { continue }
+        let rows: Option<J> = try json.parse(line)
+        match move rows {
+            .Some(.List { items }) => {
+                for row in move items { if row.is_at("0", "wrb.fr") { frames.push(row) } }
+            },
+            _ => { malformed = true },
+        }
+    }
+    let asked = request_rpc ?? ""
+    let failure: J = .Null
+    for f in frames {
+        let rpc = diagnostics.rpc_of(f)
+        let kind = diagnostics.operation(rpc)
+        let matching = kind != "" && diagnostics.matches_mode(kind, video)
+        let details = f.copy_at("5.2")
+        let status = f.uint_at("5.0")
+        let security = diagnostics.security(f)
+        let code = diagnostics.reason(details)
+        if !security && !(matching && f.null_at("2") && (details.is_list() || (status ?? 0) > 0)) { continue }
+        let known = match status {
+            .Some(7) => code != "",
+            .Some(8) => code == "model_access_denied" || code == "model_daily_quota",
+            _ => false,
+        }
+        let refused = matching && diagnostics.is_submit(f) && asked == rpc && http == 200 && f.len() > 2 && f.null_at("2")
+            && known && frames.len() == 1 && !prior && !malformed
+        let reason = if security { diagnostics.UNUSUAL } else if code != "" { code } else {
+            match status {
+                .Some(7) => "permission_denied",
+                .Some(8) => "quota_exceeded",
+                .Some(16) => "login_required",
+                .Some(14) => "unavailable",
+                _ => "rpc_error",
+            }
+        }
+        let info = json.of([
+            ("rpc", if kind != "" { json.s(rpc) } else { .Null }),
+            ("operation", json.s(if kind != "" { kind } else { "unknown" })),
+            ("http_status", json.n(http)),
+            ("rpc_status", if status is .Some(n) && n <= 16 { json.n(n) } else { .Null }),
+            ("refused", json.b(refused)), ("reason", json.s(reason)),
+        ])
+        if security {
+            issue = info
+            fail fault.stop("Flow security warning (PUBLIC_ERROR_UNUSUAL_ACTIVITY), check Flow before trying again")
+        }
+        if asked == rpc || failure.is_null() { failure = info }
+    }
+    if http == 403 || ((frames.is_empty() || malformed) && text.contains(diagnostics.UNUSUAL)) {
+        issue = diagnostics.http_issue(http, if http == 403 { "http_forbidden" } else { "unparsed_security_warning" })
+        fail fault.stop("security challenge, check Flow before trying again")
+    }
+    if http != 200 {
+        issue = diagnostics.http_issue(http, "http_error")
+        fail fault.stop("unexpected Flow HTTP status $http")
+    }
+    let failed = !failure.is_null()
+    if failed { issue = failure }
+    let kept: Vec<J> = []
+    let mine: u64 = 0
+    let broken = false
+    for f in move frames {
+        let kind = diagnostics.operation(diagnostics.rpc_of(f))
+        if kind == "" || !diagnostics.matches_mode(kind, video) { continue }
+        if failed && f.text_at("2").is_none() { continue }
+        mine += 1
+        if f.text_at("2") is .Some(body) {
+            let ok: Option<J> = try json.parse(body)
+            if ok.is_none() {
+                broken = true
+                continue
+            }
+        }
+        kept.push(f)
+    }
+    if failed { fault.need(mine > 0, "Flow operation failed, check job status")? }
+    fault.need(!broken || !kept.is_empty(), "malformed Flow response")?
+    if (malformed || broken) && !kept.is_empty() && issue.is_null() {
+        issue = json.of([("reason", json.s("malformed_response")), ("refused", json.b(false))])
+    }
+    kept
+}
+
+pub fn diagnostics.worker_lost(input: J) -> Stop {
+    let out = json.of([
+        ("code", json.s("worker_response_lost")),
+        ("detail", json.s("worker response lost, check status before proceeding")), ("retry", json.b(false)),
+    ])
+    if input.text_at("id") is .Some(id) {
+        out.set("id", json.s(id.to_owned()))
+        out.set("command", json.s("bloodflow status $id"))
+    }
+    fault.report(out)
+}
+
+/// The receipt for a job that stopped: `report` moves to the state its evidence supports.
+pub fn diagnostics.stopped(move report: J, move diag: J, error: Stop) -> J {
+    if report.is_at("state", "preparing") { report.set("state", json.s("stopped_before_submit")) }
+    else if diag.is_at("phase", "publish") || (diag.is_at("phase", "download") && diag.is_at("evidence", "identified")) {
+        report.set("state", json.s("delivery_failed"))
+        report.set("submitted", json.b(true))
+        report.set("next", json.s("recover"))
+        if error.report_of() is .Some(cause) {
+            for field in ["files", "delivered", "missing_ids"] { report.set(field, cause.copy_at(field)) }
+        }
+        if diag.remove("saved_files") is .Some(files) && files.is_list() {
+            report.set("delivered", json.n(files.len()))
+            let missing: Vec<J> = []
+            for id in diag.copy_at("media_ids").items() {
+                let saved = false
+                for file in files.items() { if file.copy_at("media_id") == id { saved = true } }
+                if !saved { missing.push(id.to_owned()) }
+            }
+            report.set("missing_ids", json.list(missing))
+            report.set("files", files)
+        }
+    } else if diag.true_at("response.refused") { report.set("state", json.s("refused")) }
+    let detail = error.full()
+    if security_stop(detail) {
+        report.set("code", json.s("flow_security_warning"))
+        report.set("next", json.s("inspect_flow"))
+    } else {
+        let reason: str = diag.word("response.reason")
+        if words.one_of(reason, ["model_access_denied", "model_daily_quota", "permission_denied", "quota_exceeded"]) {
+            report.set("reason", json.s(reason))
+        }
+    }
+    report.set("retry", json.b(false))
+    report.set("diagnostics", diag)
+    report.set("detail", json.s(detail))
+    report
+}

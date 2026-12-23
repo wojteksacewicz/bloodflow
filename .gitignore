@@ -1,0 +1,8 @@
+build/
+.blood/
+renders/
+__pycache__/
+*.pyc
+.DS_Store
+*.profraw
+*.profdata

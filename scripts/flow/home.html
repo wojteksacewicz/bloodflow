@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><title>Flow</title>
+<flow-projects-page><button onclick="create()"><mat-icon>add</mat-icon>New project</button>LINKS</flow-projects-page>
+<script src="/shared.js"></script>
+<script>
+rpc([['nzlxg',[]]])
+var create=async()=>{
+  const made=payload(await rpc([['jHPbke',[]]]))
+  history.pushState(null,'','/project/'+made[0])
+  const next=await (await fetch(location)).text()
+  document.open();document.write(next);document.close()
+}
+</script>

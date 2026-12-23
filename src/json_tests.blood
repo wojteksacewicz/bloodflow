@@ -1,0 +1,32 @@
+namespace bloodflow
+
+test "round trips like serde_json" {
+    let cases = [
+        ("{\"b\":1,\"a\":[1.5,-2,true,null,\"x\\n\\u00e9\\ud83d\\ude00\"]}", "{\"a\":[1.5,-2,true,null,\"x\\né😀\"],\"b\":1}"),
+        (" [100.0, 1e2, 18446744073709551615, 18446744073709551616, -0, 1e-7, 1e16, 0.1] ", "[100.0,100.0,18446744073709551615,1.8446744073709552e19,-0.0,1e-7,1e16,0.1]"),
+        ("{\"a\":1,\"a\":2}", "{\"a\":2}"),
+        ("\"\\u0001\\u007f\\/\"", "\"\\u0001\u{7f}/\""),
+    ]
+    for (raw, want) in cases {
+        assert json.parse(raw)?.show() == want
+    }
+}
+
+test "refuses what serde_json refuses" {
+    for raw in ["", "01", "1.", "[1,]", "{\"a\"}", "\"\\ud800\"", "\"\n\"", "nul", "1 2", "{,}", "+1", "1e999"] {
+        let got: Option<J> = try json.parse(raw)
+        assert got.is_none()
+    }
+    let twice: Option<J> = try json.parse_unique("{\"a\":1,\"a\":2}")
+    assert twice.is_none()
+}
+
+test "edits and paths" {
+    let v = json.of([("n", json.n(1)), ("list", json.list([json.s("x"), json.of([("k", json.b(true))])]))])
+    assert v.true_at("list.1.k")
+    assert v.is_at("list.0", "x")
+    assert v.null_at("list.7.k")
+    v.set("a", json.s("z"))
+    assert v.remove("n") == .Some(json.n(1))
+    assert v.show() == "{\"a\":\"z\",\"list\":[\"x\",{\"k\":true}]}"
+}

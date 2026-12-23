@@ -1,0 +1,298 @@
+/// The operating system as bloodflow uses it: private files, locks, atomic publishing, child
+/// processes and time. Every failure is a [[Stop]].
+namespace bloodflow
+
+pub bundle Sys = {
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process,
+    std.os.Libc, std.sys.ProcSys, host.RawFs
+}
+
+pub shareable extern service host.RawFs {
+    @target(os = "macos") fn rename_exclusive(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renamex_np";
+    @target(os = "macos") fn clone_file(from: std.ffi.CStr, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "clonefile";
+    @target(os = "linux") fn rename_at(a: i32, from: std.ffi.CStr, b: i32, to: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
+}
+
+priv fn host.os_path(p: str) -> std.path.OsPath { std.path.OsPath.from_str(p) }
+
+pub fn host.env(name: str) -> Option<str> needs { Sys } { std.sys.Env.var(name) }
+
+/// This process's environment as `NAME=value` lines.
+pub fn host.environ() -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { out.push("$k=$v") }
+    out
+}
+
+pub fn host.home() -> str needs { Sys } fails { Stop } {
+    let base = fault.some(host.env("HOME"), "home directory missing")?
+    let root = host.join(base, ".local/share/bloodflow")
+    if !host.is_dir(root) { host.make_dirs(root)? }
+    root
+}
+
+pub fn host.join(base: str, leaf: str) -> str {
+    if leaf.starts_with("/") { return leaf.clone() }
+    if base.ends_with("/") || base.is_empty() { "$base$leaf" } else { "$base/$leaf" }
+}
+
+/// The last path component, or nothing for `/`, `.` and `..`.
+pub fn host.file_name(p: str) -> Option<str> {
+    let t: view str = host.trim(p)
+    let name: view str = match host.last_slash(t) { .Some(i) => t[i + 1..t.len()], .None => t }
+    if name.is_empty() || name == "." || name == ".." { .None } else { .Some(name.to_owned()) }
+}
+
+pub fn host.parent(p: str) -> str {
+    let t: view str = host.trim(p)
+    match host.last_slash(t) {
+        .Some(0) => "/",
+        .Some(i) => host.trim(t[0..i]).to_owned(),
+        .None => "",
+    }
+}
+
+priv fn host.trim(p: str) -> view str {
+    let raw: [u8] = p
+    let end = raw.len()
+    while end > 1 && raw[end - 1] == '/' { end -= 1 }
+    p[0..end]
+}
+
+priv fn host.last_slash(p: str) -> Option<u64> {
+    let raw: [u8] = p
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// The text after the final dot of the file name, as Rust's `Path::extension` reads it.
+pub fn host.extension(p: str) -> Option<str> {
+    let .Some(name) = host.file_name(p) else { return .None }
+    let raw: [u8] = name
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == '.' {
+            if i == 0 { return .None }
+            let ext: view str = name[i + 1..name.len()]
+            return .Some(ext.to_owned())
+        }
+    }
+    .None
+}
+
+pub fn host.stem(p: str) -> str {
+    let name = host.file_name(p) ?? ""
+    let end = match host.extension(p) { .Some(e) => name.len() - e.len() - 1, .None => name.len() }
+    name[0..end].clone()
+}
+
+pub fn host.with_extension(p: str, ext: str) -> str {
+    let dir = host.parent(p)
+    let name = host.stem(p)
+    let leaf = if ext.is_empty() { name } else { "$name.$ext" }
+    if dir.is_empty() { leaf } else { host.join(dir, leaf) }
+}
+
+pub fn host.read(path: str) -> Vec<u8> needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.read(path))? }
+
+pub fn host.read_text(path: str) -> str needs { Sys } fails { Stop } {
+    let raw = host.read(path)?
+    std.text.from_utf8(raw) catch { std.Malformed { .. } => fail fault.stop("stream did not contain valid UTF-8") }
+}
+
+pub fn host.read_json(path: str) -> J needs { Sys } fails { Stop } {
+    let raw = host.read(path)?
+    json.parse(raw) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("invalid JSON") }
+}
+
+/// Metadata of `path` itself, not of what a symlink points at.
+pub fn host.lstat(path: str) -> std.sys.Stat needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.stat_os(host.os_path(path)))? }
+pub fn host.stat(path: str) -> std.sys.Stat needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.stat_follow_os(host.os_path(path)))? }
+
+pub fn host.try_exists(path: str) -> bool needs { Sys } fails { Stop } {
+    match (try host.stat(path)) {
+        .Ok(_) => true,
+        .Err(e) => if e.code == 2 { false } else { fail move e },
+    }
+}
+pub fn host.is_dir(path: str) -> bool needs { Sys } { match (try host.stat(path)) { .Ok(s) => s.kind is .Dir, .Err(_) => false } }
+pub fn host.is_file(path: str) -> bool needs { Sys } { match (try host.stat(path)) { .Ok(s) => s.kind is .File, .Err(_) => false } }
+pub fn host.is_symlink(path: str) -> bool needs { Sys } { match (try host.lstat(path)) { .Ok(s) => s.kind is .Symlink, .Err(_) => false } }
+
+pub fn host.list(dir: str) -> Vec<std.sys.DirEntry> needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.list(dir))? }
+
+/// The absolute path of an existing file with every symlink followed.
+pub fn host.canonical(path: str) -> str needs { Sys } fails { Stop } {
+    let _ = host.stat(path)?
+    fault.io(try std.sys.Fs.resolve(path))?
+}
+pub fn host.cwd() -> str needs { Sys } fails { Stop } { host.canonical(".")? }
+
+/// Creates one directory with mode 0700, failing if anything is already there.
+pub fn host.make_dir(path: str) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.create_dir_mode_os(host.os_path(path), 448))? }
+
+/// Creates `path` and its missing parents with mode 0700.
+pub fn host.make_dirs(path: str) needs { Sys } fails { Stop } {
+    if host.is_dir(path) { return }
+    let up = host.parent(path)
+    if !up.is_empty() && up != path { host.make_dirs(up)? }
+    match (try host.make_dir(path)) {
+        .Ok(_) => (),
+        .Err(e) => if !host.is_dir(path) { fail move e },
+    }
+}
+
+/// Opens with mode 0600 and never through a symlink.
+pub fn host.open(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { Sys } fails { Stop } {
+    std.sys.Fs.open_mode_os(host.os_path(path), how, 384) catch { std.sys.IoError { kind, .. } => fail fault.errno(fault.code_of(kind)) }
+}
+pub fn host.open_lock(path: str) -> std.os.Fd needs { Sys } fails { Stop } { host.open(path, .ReadWriteCreateNoFollow)? }
+pub fn host.open_new(path: str) -> std.os.Fd needs { Sys } fails { Stop } { host.open(path, .ReadWriteCreateNew)? }
+pub fn host.close(move fd: std.os.Fd) needs { Sys } { std.sys.Fs.close_quiet(move fd) }
+
+pub fn host.lock(fd: std.os.Fd) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.lock(fd, .Exclusive))? }
+
+/// Whether the lock was free. It is held until `fd` closes.
+pub fn host.try_lock(fd: std.os.Fd) -> bool needs { Sys } fails { Stop } {
+    match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => true,
+        .Err(e) => if e.kind is .WouldBlock { false } else { fault.io(Result<bool, std.sys.IoError>.Err(e))? },
+    }
+}
+
+pub fn host.write_all(fd: std.os.Fd, bytes: [u8]) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.write_all(fd, bytes))? }
+pub fn host.sync(fd: std.os.Fd) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.sync(fd, .Stable))? }
+pub fn host.sync_dir(path: str) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.sync_dir_os(host.os_path(path)))? }
+
+/// Writes and flushes a private file that must not exist yet.
+pub fn host.write_new(path: str, bytes: [u8]) needs { Sys } fails { Stop } {
+    let fd = host.open_new(path)?
+    defer host.close(move fd)
+    host.write_all(fd, bytes)?
+    host.sync(fd)?
+}
+
+/// Replaces or creates a private file and flushes it.
+pub fn host.write_over(path: str, bytes: [u8]) needs { Sys } fails { Stop } {
+    let fd = host.open_lock(path)?
+    defer host.close(move fd)
+    fault.io(try std.sys.Fs.truncate(fd, 0))?
+    host.write_all(fd, bytes)?
+    host.sync(fd)?
+}
+
+pub fn host.rename(from: str, to: str) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.rename_os(host.os_path(from), host.os_path(to)))? }
+pub fn host.hard_link(from: str, to: str) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.link_os(host.os_path(from), host.os_path(to)))? }
+pub fn host.remove(path: str) needs { Sys } fails { Stop } { fault.io(try std.sys.Fs.remove_os(host.os_path(path)))? }
+
+/// Removes a directory tree, failing when it is not there.
+pub fn host.remove_tree(path: str) needs { Sys } fails { Stop } {
+    let _ = host.lstat(path)?
+    fault.io(try std.sys.Fs.remove_tree(path))?
+}
+
+/// Moves `from` to `to` and fails if `to` exists.
+pub fn host.publish(from: str, to: str) needs { Sys } fails { Stop } {
+    let code: i32 = provide { std.mem.Arena } {
+        try {
+            let a = std.ffi.CStr.from_str(from)?
+            let b = std.ffi.CStr.from_str(to)?
+            if std.os.linux() { host.RawFs.rename_at(-100, a, -100, b, 1)? } else { host.RawFs.rename_exclusive(a, b, 4)? }
+        } catch {
+            std.os.Errno { code } => code,
+            std.Malformed { .. } => std.os.EINVAL,
+        }
+    }
+    if code != 0 { fail fault.errno(code) }
+}
+
+/// Whether this user may create entries in the directory `path`.
+pub fn host.writable(path: str) -> bool needs { Sys } {
+    provide { std.mem.Arena } {
+        try { host.RawFs.access(std.ffi.CStr.from_str(path)?, 3) == 0 } catch { std.Malformed { .. } => false }
+    }
+}
+
+/// A copy-on-write copy, or `false` where the file system has none.
+pub fn host.clone_copy(from: str, to: str) -> bool needs { Sys } {
+    if !(std.os.target() is .MacOs) { return false }
+    provide { std.mem.Arena } {
+        try {
+            host.RawFs.clone_file(std.ffi.CStr.from_str(from)?, std.ffi.CStr.from_str(to)?, 0)? == 0
+        } catch {
+            std.os.Errno { .. } | std.Malformed { .. } => false,
+        }
+    }
+}
+
+/// Copies `from` into a new private file and flushes it.
+pub fn host.copy_new(from: str, to: str) needs { Sys } fails { Stop } {
+    let input = host.open(from, .Read)?
+    defer host.close(move input)
+    let fd = host.open_new(to)?
+    defer host.close(move fd)
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    loop {
+        buf.clear()
+        if fault.io(try std.sys.Fs.read_some(input, mut buf))? == 0 { break }
+        host.write_all(fd, buf)?
+    }
+    host.sync(fd)?
+}
+
+/// Whether `path` is a directory that only its owner can reach.
+pub fn host.is_private(path: str) -> bool needs { Sys } fails { Stop } {
+    let s = host.lstat(path)?
+    s.kind is .Dir && s.mode & 63 == 0
+}
+
+pub fn host.executable(path: str) -> bool needs { Sys } {
+    match (try host.stat(path)) { .Ok(s) => s.kind is .File && s.mode & 73 != 0, .Err(_) => false }
+}
+
+pub fn host.available(name: str) -> bool needs { Sys } {
+    if name.starts_with("/") { return host.executable(name) }
+    for dir in std.path.split_paths(host.env("PATH") ?? "") {
+        if host.executable(host.join(dir, name)) { return true }
+    }
+    false
+}
+
+pub fn host.browser() -> Option<str> needs { Sys } {
+    if host.env("BLOODFLOW_CHROME") is .Some(path) {
+        return if path.starts_with("/") && host.executable(path) { .Some(path) } else { .None }
+    }
+    let paths: Vec<str> = if std.os.linux() {
+        ["/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+    } else {
+        let apps: Vec<str> = []
+        for name in ["Google Chrome", "Chromium", "Helium", "Microsoft Edge", "Brave Browser"] {
+            apps.push("/Applications/$name.app/Contents/MacOS/$name")
+        }
+        apps
+    }
+    for p in move paths {
+        if host.executable(p) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn host.uuid() -> std.Uuid needs { Sys } fails { Stop } { fault.os(try std.Uuid.v4())? }
+
+pub const host.SECOND: u64 = 1000000000
+pub const host.MILLI: u64 = 1000000
+
+/// Monotonic nanoseconds, for deadlines and elapsed time.
+pub fn host.now() -> u64 needs { Sys } { std.sys.Clock.now() }
+pub fn host.since_ms(start: u64) -> u64 needs { Sys } { (host.now() - start) / host.MILLI }
+pub fn host.sleep_ms(ms: u64) needs { Sys } { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+pub fn host.unix_secs() -> u64 needs { Sys } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+
+/// The path of the running program.
+pub fn host.self_path() -> str needs { Sys } fails { Stop } { fault.os(try std.os.self_path())? }

@@ -1,0 +1,107 @@
+/// One generation from settings to receipt. The receipt says "submission_uncertain" on disk before
+/// the click that can spend credits, so no crash can hide a submission.
+namespace bloodflow
+
+pub fn flow.escape(mut b: Browser) needs { Sys } fails { Stop } { b.press("Escape", 27)? }
+
+pub fn flow.close_settings(mut b: Browser) needs { Sys } fails { Stop } {
+    let _ = b.action("closed", json.of([("project", if b.project is .Some(id) { json.id(id) } else { .Null })]))?
+}
+
+priv struct Reservation { dir: str, id: std.Uuid, batch_id: Option<std.Uuid>, project: std.Uuid, mode: Mode, credits: u64, uncertain: bool = false }
+
+priv fn Reservation.report(r: Reservation) -> J {
+    let v = json.of([
+        ("id", json.id(r.id)), ("project", json.id(r.project)), ("browser_mode", json.s(r.mode.name())),
+        ("state", json.s(if r.uncertain { "submission_uncertain" } else { "preparing" })), ("credits", json.n(r.credits)), ("retry", json.b(false)),
+    ])
+    if !r.uncertain { v.set("submitted", json.b(false)) }
+    v
+}
+
+priv fn Reservation.submit(mut r: Reservation, mut b: Browser, plan: J, bound: J, diag: J) needs { Sys } fails { Stop } {
+    let video = plan.is_at("mode", "video")
+    fault.need(!r.uncertain, "already submitted")?
+    assets.verify(mut b, bound)?
+    let _ = b.action("confirm", plan)?
+    b.check_before_submit(video)?
+    batch.before_submit(r.id, r.batch_id)?
+    r.uncertain = true
+    let report = r.report()
+    report.set("diagnostics", diag.clone())
+    flow.save(r.dir, report)?
+    let point = b.action("confirm", plan)?
+    b.check_before_submit(video)?
+    b.click_box(point)?
+}
+
+pub fn flow.execute(mut b: Browser, move j: Job, move plan: J, submit: bool, start: u64) -> J needs { Sys } fails { Stop } {
+    let diag = json.of([("browser_ready_ms", json.n(host.since_ms(start))), ("phase", json.s("settings"))])
+    let check = b.action("settings", plan)?
+    diag.set("settings_ms", json.n(host.since_ms(start)))
+    plan.set("credits", check.copy_at("credits"))
+    plan.set("settings_checked", json.b(true))
+    if !submit {
+        flow.close_settings(mut b)?
+        return plan
+    }
+    let credits = fault.some(check.uint_at("credits"), "credit_guard")?
+    fault.need(credits <= j.max_credits, "credit_guard")?
+    let id = fault.some(j.id, "submission requires a unique id UUID")?
+    let r = Reservation { dir: batch.reserve_dir(id, j.batch_id)?, id, batch_id: j.batch_id, project: j.project, mode: b.mode, credits }
+    let active = flow.activity(r.dir)?
+    defer host.close(move active)
+    flow.save(r.dir, r.report())?
+    let latest = host.join(host.home()?, "last-job")
+    host.make_dirs(latest)?
+    flow.save(latest, json.of([("id", json.id(id))]))?
+    diag.set("phase", json.s("preparing"))
+    let outcome = try flow.generate(mut b, j, mut plan, mut r, mut diag, start)
+    diag.set("elapsed_ms", json.n(host.since_ms(start)))
+    match (move outcome) {
+        .Ok(v) => {
+            diag.set("phase", json.s("done"))
+            catalog.result_counts(mut v, j.count)
+            v.set("browser_mode", json.s(b.mode.name()))
+            v.set("diagnostics", diag)
+            v.set("project", json.id(j.project))
+            v.set("credits", json.n(credits))
+            v.set("submitted", json.b(true))
+            flow.save_result(r.dir, mut v)
+            if v.is_at("state", "complete") { let _ = v.remove("diagnostics") }
+            v
+        },
+        .Err(e) => {
+            let report = diagnostics.stopped(r.report(), diag, e)
+            flow.save_result(r.dir, mut report)
+            fail fault.report(report)
+        },
+    }
+}
+
+priv fn flow.generate(mut b: Browser, j: Job, mut plan: J, mut r: Reservation, mut diag: J, start: u64) -> J needs { Sys } fails { Stop } {
+    flow.close_settings(mut b)?
+    b.jitter(50, 120)
+    let _ = b.action("focus", plan)?
+    b.jitter(40, 100)
+    let _ = b.call("Input.insertText", json.of([("text", json.s(j.prompt))]))?
+    let bound = assets.attach(mut b, j, r.dir)?
+    let before = b.action("grid", json.of([("project", json.id(j.project)), ("baseline", json.b(true))]))?
+    let _ = b.call("Network.enable", json.of([("maxResourceBufferSize", json.n(8388608)), ("maxTotalBufferSize", json.n(33554432))]))?
+    if !j.refs.is_empty() || !j.frames.is_empty() || j.bound() {
+        let again = b.action("settings", plan)?
+        fault.need(again.uint_at("credits") == .Some(r.credits), "credit_guard")?
+        flow.close_settings(mut b)?
+    }
+    plan.set("prompt", json.s(j.prompt))
+    let _ = b.action("submit", plan)?
+    b.jitter(60, 150)
+    diag.set("phase", json.s("submit"))
+    diag.set("before_click_ms", json.n(host.since_ms(start)))
+    let grid = b.watch_grid(j.project, j.duration.is_some())?
+    r.submit(mut b, plan, bound, diag)?
+    diag.set("phase", json.s("result"))
+    let outcome = try media.collect(mut b, j, r.dir, before, mut diag, grid)
+    diag.set("submit_requests_seen", json.n(b.submit_requests))
+    fault.pass(move outcome)?
+}

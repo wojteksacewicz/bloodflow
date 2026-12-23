@@ -1,0 +1,195 @@
+namespace bloodflow
+
+priv fn discovery.invalid(text: str) -> str {
+    let at: u64 = 0
+    for c in text.chars() {
+        let t = std.text.from_scalar(c)
+        if !"0123456789abcdefABCDEF-".contains(t) { return "invalid project: invalid character: found `$t` at $at" }
+        at += t.len()
+    }
+    let parts = text.split("-")
+    if !text.contains("-") { return "invalid project: invalid length: found ${text.len()}" }
+    if parts.len() != 5 { return "invalid project: invalid group count: expected 5, found ${parts.len()}" }
+    let lengths: Vec<u64> = [8, 4, 4, 4, 12]
+    for i in 0..5 {
+        if parts[i].len() != lengths[i] { return "invalid project: invalid group length in group $i: expected ${lengths[i]}, found ${parts[i].len()}" }
+    }
+    "invalid project"
+}
+
+priv fn discovery.name(t: str) -> bool { !t.trim().is_empty() && t.len() <= 150 && !words.has_control(t) }
+
+pub fn discovery.validate(args: [str], input: J) needs { Sys } fails { Stop } {
+    let empty = input.is_null() || (input.is_obj() && input.len() == 0)
+    if empty && words.any(args, ["credits","doctor live"]) { return }
+    if (empty && words.like(args,"doctor live --deep *")) || words.like(args,"options image|video *") {
+        let raw = args[args.len() - 1]
+        let .Some(p) = json.parse_id(raw) else { fail fault.stop(discovery.invalid(raw)) }
+        fault.need(p != std.Uuid.nil(),"invalid project")?
+        if empty { return }
+        fault.need(surfaces.fields(input, ["model","references"]) && (input.null_at("model") || input.is_text_at("model")) &&
+            (!input.has("references") || input.copy_at("references").boolean().is_some()),"invalid options")?
+        fault.need(!input.true_at("references") || args[1] == "video","references selection is video only")?
+        if input.text_at("model") is .Some(t) { fault.need(discovery.name(t),"invalid model")? }
+        return
+    }
+    if words.like(args,"project create") {
+        let msg = "expected project name and id UUID"
+        fault.need(surfaces.fields(input, ["id","name"]) && input.is_text_at("name"), msg)?
+        let id = fault.some(input.id_at("id"), msg)?
+        fault.need(id != std.Uuid.nil(),"expected nonzero id")?
+        fault.need(discovery.name(input.word("name")),"invalid project name")?
+        fault.need(!host.try_exists(host.join(host.home()?, id.text()))?,"duplicate job id, use status")?
+        return
+    }
+    fail fault.stop("invalid discovery request")
+}
+
+priv fn discovery.page(mut b: Browser, op: str, data: J) -> J needs { Sys } fails { Stop } {
+    let state = surfaces.script(mut b, scripts.page_js(), op, data, false,"Flow stopped")?
+    fault.need(state.is_obj(),"missing discovery data")?
+    state
+}
+
+priv fn discovery.balance(v: J) -> u64 fails { Stop } {
+    fault.need(v.is_list(),"missing Flow balance")?
+    if v.uint_at("0") is .Some(amount) { return amount }
+    fault.need(v.len() >= 7 && v.null_at("0") && (v.null_at("1") || v.copy_at("1").sint().is_some()) &&
+        v.copy_at("2").sint().is_some() && v.copy_at("3").sint().is_some() && v.null_at("5") && v.copy_at("6").is_list(),"unrecognized Flow balance")?
+    0
+}
+
+priv fn discovery.payload(text: str, rpc: str) -> Option<J> fails { Stop } {
+    let result: Option<J> = .None
+    for f in surfaces.frames(text, rpc) {
+        fault.need(result.is_none(),"ambiguous Flow reply")?
+        let raw = fault.some(f.text_at("2"),"Flow operation rejected")?
+        let .Ok(v) = try json.parse(raw) else { fail fault.stop("unreadable Flow reply") }
+        result = .Some(v)
+    }
+    result
+}
+
+priv fn discovery.reply(mut b: Browser, rpc: str) -> J needs { Sys } fails { Stop } {
+    let start = host.now()
+    loop {
+        let elapsed = host.since_ms(start)
+        if elapsed >= 30000 { break }
+        b.await_reply(30000-elapsed)?
+        let result: Option<J> = .None
+        let replies = std.mem.replace(mut b.responses, [])
+        for r in replies {
+            fault.need(r.status != 403,"security challenge")?
+            if r.status != 200 { continue }
+            let text = surfaces.body(mut b, r.id, true)?
+            fault.need(!text.contains("PUBLIC_ERROR_UNUSUAL_ACTIVITY"),"security challenge")?
+            if discovery.payload(text, rpc)? is .Some(v) {
+                fault.need(result.is_none(),"ambiguous Flow reply")?
+                result = .Some(v)
+            }
+        }
+        if move result is .Some(v) { return v }
+    }
+    fail fault.stop("Flow did not confirm the requested operation")
+}
+
+priv fn discovery.record(dir: str, id: std.Uuid, state: str, project: Option<std.Uuid>) -> J needs { Sys } fails { Stop } {
+    let r = json.of([("state", json.s(state)), ("id", json.id(id)), ("retry", json.b(false))])
+    if project is .Some(p) {
+        r.set("project", json.id(p))
+        flow.save_result(dir, mut r)
+        if r.true_at("status_write_failed") {
+            r.set("code", json.s("status_write_failed"))
+            r.set("creation_id", json.id(id))
+            r.set("detail", json.s("project created but receipt could not be saved, use the returned project ID and do not recreate"))
+            fail fault.report(r)
+        }
+    } else { flow.save(dir, r)? }
+    r
+}
+
+priv fn discovery.create_once(mut b: Browser, id: std.Uuid, state: Option<str>) -> (std.Uuid, J) needs { Sys } fails { Stop } {
+    let _ = discovery.page(mut b,"home", .Null)?
+    let _ = b.call("Network.enable", json.obj())?
+    let dir = batch.reserve_dir(id, .None)?
+    let _ = discovery.record(dir, id,"project_create_uncertain", .None)?
+    if state is .Some(path) { flow.save(path, json.of([("creating", json.id(id))]))? }
+    b.begin_capture()
+    let msg = "create outcome uncertain, inspect Flow before another attempt"
+    let _ = fault.ctx(try discovery.page(mut b,"create", .Null), msg)?
+    let created = fault.ctx(try discovery.reply(mut b,"jHPbke"), msg)?
+    let p = fault.some(created.id_at("0"),"unconfirmed creation, inspect Flow")?
+    fault.need(p != std.Uuid.nil(),"unconfirmed creation, inspect Flow")?
+    let _ = discovery.record(dir, id,"project_created", .Some(p))?
+    (p, created)
+}
+
+pub fn discovery.create_default(mut b: Browser, id: std.Uuid, state: str) -> std.Uuid needs { Sys } fails { Stop } {
+    let (p, _) = discovery.create_once(mut b, id, .Some(state.clone()))?
+    p
+}
+
+priv fn discovery.rename(mut b: Browser, p: std.Uuid, name: str) needs { Sys } fails { Stop } {
+    let data = json.of([("project", json.id(p)), ("name", json.s(name))])
+    let _ = discovery.page(mut b,"select_title", data)?
+    b.begin_capture()
+    let _ = b.call("Input.insertText", json.of([("text", json.s(name))]))?
+    let _ = discovery.page(mut b,"check_title", data)?
+    for event in ["keyDown","keyUp"] {
+        let _ = b.call("Input.dispatchKeyEvent", json.of([("type", json.s(event)), ("key", json.s("Enter")), ("code", json.s("Enter")), ("windowsVirtualKeyCode", json.n(13))]))?
+    }
+    fault.need(discovery.reply(mut b,"o8DA4")?.is_at("0", name),"unconfirmed title")?
+}
+
+pub fn discovery.run(mut b: Browser, args: [str], input: J) -> J needs { Sys } fails { Stop } {
+    discovery.validate(args, input)?
+    if args[0] == "credits" {
+        let credits = discovery.balance(discovery.reply(mut b,"nzlxg")?)?
+        return json.of([("credits", json.n(credits)), ("source", json.s("flow.google.com")), ("submitted", json.b(false))])
+    }
+    if words.like(args,"doctor live") {
+        let _ = discovery.page(mut b,"home", .Null)?
+        return json.of([("projects_page_ready", json.b(true)), ("session_checked", json.b(true)), ("signed_in", json.b(true)), ("submitted", json.b(false))])
+    }
+    if args[0] == "project" {
+        let id = dispatch.field_id(input,"id")?
+        let (p, created) = discovery.create_once(mut b, id, .None)?
+        project.remember(p)?
+        let name = input.word("name")
+        if !created.is_at("1.0", name) {
+            fault.ctx(try discovery.rename(mut b, p, name),"project ${p.text()} was created, rename unconfirmed, use status ${id.text()}")?
+        }
+        return discovery.record(host.join(host.home()?, id.text()), id,"project_named", .Some(p))?
+    }
+    let p = app.uuid(args[args.len() - 1])?
+    fault.need(b.project == .Some(p),"wrong project")?
+    if args[0] == "doctor" { return b.action("doctor", json.of([("project", json.id(p))]))? }
+    let mode = args[1]
+    let refs = input.true_at("references")
+    let model = if input.is_text_at("model") { json.s(request.model(input.word("model"))) } else { caps(b.mode).copy_at("$mode.model") }
+    let data = json.of([("project", json.id(p)), ("model", model), ("mode", json.s(mode)), ("refs", json.n(if refs { 1 } else { 0 }))])
+    let selected = b.action("inspect", data)?
+    let _ = data.remove("refs")
+    data.set("model", selected.copy_at("model"))
+    data.set("references", json.b(refs))
+    let settings = discovery.page(mut b,"options", data)?
+    if settings.true_at("aspect_menu") { flow.escape(mut b)? }
+    flow.close_settings(mut b)?
+    settings
+}
+
+test "Flow balances only accept observed shapes and a unique response" {
+    let cases: Vec<(str, u64)> = [("[54,0,8,1,null,54,[1]]", 54), ("[0]", 0), ("[null,null,2,2,null,null,[1,2]]", 0)]
+    for (raw, want) in cases {
+        assert discovery.balance(json.parse(raw)?)? == want
+    }
+    for raw in ["[null,null,2,2,null,4,[1,2]]","[null]","[false]","[-1]","{\"0\":600}"] {
+        assert (try discovery.balance(json.parse(raw)?)).is_err()
+    }
+    let frame = "[[\"wrb.fr\",\"nzlxg\",\"[50,0,8,1,null,50,[1]]\"]]"
+    let other = "[[\"wrb.fr\",\"jHPbke\",\"[10]\"]]"
+    assert discovery.balance(fault.some(discovery.payload(")]}'\n354\n$other\n$frame","nzlxg")?,"missing balance")?)? == 50
+    assert (try discovery.payload("$frame\n$frame","nzlxg")).is_err()
+    assert discovery.payload(other,"nzlxg")?.is_none()
+    assert (try discovery.payload("[[\"wrb.fr\",\"nzlxg\",null]]","nzlxg")).is_err()
+}

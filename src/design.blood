@@ -1,0 +1,165 @@
+namespace bloodflow
+
+priv const design.PNG: u64 = 33554432
+priv const design.TOTAL: u64 = 67108864
+priv const design.SVG: u64 = 100663296
+priv const design.PREFIX: str = "data:image/png;base64,"
+
+priv fn design.index(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn design.validate(raw: [u8], mut total: u64) -> (u64, u64) fails { Stop } {
+    fault.need(raw.len() <= design.PNG && raw.len() <= design.TOTAL - total, "PNG input too large")?
+    total += raw.len()
+    assets.decode(raw, true)?
+}
+
+priv fn design.compose(stage: str, paths: Vec<str>) -> J needs { Sys } fails { Stop } {
+    fault.need(paths.len() > 0 && paths.len() <= 32,"expected 1 to 32 PNGs")?
+    let fd = host.open_new(stage)?
+    defer host.close(move fd)
+    let total: u64 = 0
+    let width: u64 = 0
+    let height: u64 = 0
+    for i in 0..paths.len() {
+        let left = design.TOTAL-total
+        let png = assets.read(paths[i], if left < design.PNG { left } else { design.PNG }, false)?
+        let (w, h) = design.validate(png, mut total)?
+        if i == 0 {
+            width = w
+            height = h
+            host.write_all(fd,"<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\" width=\"$w\" height=\"$h\" viewBox=\"0 0 $w $h\">\n")?
+        } else { fault.need(w == width && h == height,"layers must share a canvas size")? }
+        let n = i+1
+        host.write_all(fd,"<g id=\"layer-${design.index(n)}\" inkscape:label=\"Layer $n\" inkscape:groupmode=\"layer\"><image width=\"$w\" height=\"$h\" href=\"${design.PREFIX}")?
+        host.write_all(fd, std.enc.base64_str(png, .Standard))?
+        host.write_all(fd,"\"/></g>\n")?
+    }
+    host.write_all(fd,"</svg>\n")?
+    json.of([("count", json.n(paths.len())), ("width", json.n(width)), ("height", json.n(height))])
+}
+
+priv fn design.svg_tag(stack: Vec<xml.Token>, text: str) -> bool {
+    let i = stack.len()
+    let node = stack[i-1]
+    let prefix = text[node.name_start..node.prefix_end]
+    let key = if prefix.is_empty() { "xmlns" } else { "xmlns:$prefix" }
+    while i > 0 {
+        i -= 1
+        if stack[i].attr_qualified(text, key) is .Some(a) {
+            let ns = text[a.value_start..a.value_end]
+            return ns == "http://www.w3.org/2000/svg" || (ns.is_empty() && prefix.is_empty())
+        }
+    }
+    prefix.is_empty()
+}
+
+priv fn design.base64_error(raw: [u8]) -> Stop {
+    let count = raw.len()
+    while count > 0 && raw[count - 1] == '=' { count -= 1 }
+    for i in 0..raw.len() {
+        let c = raw[i]
+        let digit = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+        if !digit && !(c == '=' && i >= count && i % 4 >= 2 && i + 2 >= raw.len()) {
+            return fault.stop("invalid base64 PNG: Invalid symbol $c, offset $i.")
+        }
+    }
+    if count % 4 == 1 { return fault.stop("invalid base64 PNG: Invalid input length: $count") }
+    if raw.len() % 4 != 0 || count == 0 { return fault.stop("invalid base64 PNG: Invalid padding") }
+    let i = count-1
+    fault.stop("invalid base64 PNG: Invalid last symbol ${raw[i]}, offset $i.")
+}
+
+priv fn design.embedded(node: xml.Token, text: str) -> Vec<u8> fails { Stop } {
+    let attrs = node.attrs(text)
+    let data: Option<Vec<u8>> = .None
+    while attrs.next(text) is .Some(a) {
+        let key = text[a.name_start..a.name_end]
+        if key != "href" && key != "xlink:href" { continue }
+        fault.need(data.is_none(),"ambiguous image source")?
+        let value = text[a.value_start..a.value_end]
+        fault.need(value.starts_with(design.PREFIX),"only embedded base64 PNGs are supported")?
+        let raw_val: [u8] = value
+        let compact = std.bytes.Bytes.with_capacity(raw_val.len() - design.PREFIX.len())
+        for c in raw_val[design.PREFIX.len()..raw_val.len()] {
+            if c != 32 && c != 9 && c != 10 && c != 12 && c != 13 { compact.push_byte(c) }
+        }
+        fault.need(compact.len() <= (design.PNG+2)/3*4,"encoded PNG too large")?
+        let .Ok(raw) = try std.enc.base64_decode_vec(compact, .Standard) else { fail design.base64_error(compact) }
+        data = .Some(raw)
+    }
+    fault.some(move data,"missing embedded PNG")?
+}
+
+priv fn design.extract(stage: str, source: str, out: str) -> J needs { Sys } fails { Stop } {
+    let bytes = assets.read(source, design.SVG, false)?
+    let .Ok(text) = try std.text.from_utf8(bytes) else { fail fault.stop("expected UTF-8 SVG") }
+    let scan = xml.Scanner.with_options(xml.Options { max_token_bytes: design.SVG })
+    scan.push(text)
+    scan.finish()
+    host.make_dir(stage)?
+    let stack: Vec<xml.Token> = []
+    let root = false
+    let total: u64 = 0
+    let layers: Vec<J> = []
+    loop {
+        let .Ok(step) = try scan.next() else { fail fault.stop("malformed SVG") }
+        let .Token { token: t } = step else { break }
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                stack.push(t)
+                let svg = design.svg_tag(stack, text)
+                let local = text[t.local_start..t.name_end]
+                if stack.len() == 1 {
+                    fault.need(!root && svg && local == "svg","expected one SVG root")?
+                    root = true
+                }
+                fault.need(stack.len() <= 128,"SVG nesting too deep")?
+                if svg && local == "image" {
+                    fault.need(layers.len() < 32,"too many layers")?
+                    let png = design.embedded(t, text)?
+                    let (w, h) = design.validate(png, mut total)?
+                    let name = "layer-${design.index(layers.len()+1)}.png"
+                    host.write_new(host.join(stage, name), png)?
+                    layers.push(json.of([("path", json.s(host.join(out, name))), ("width", json.n(w)), ("height", json.n(h))]))
+                }
+                if t.kind is .EmptyTag { let _ = stack.pop() ?? t }
+            },
+            .EndTag => {
+                let .Ok(open) = try stack.pop() else { fail fault.stop("malformed SVG") }
+                fault.need(text[open.name_start..open.name_end] == text[t.name_start..t.name_end],"malformed SVG")?
+            },
+            .Declaration => fail fault.stop("SVG document types are not supported"),
+            .Text => if stack.is_empty() { fault.need(words.is_blank(text[t.start..t.end]),"unexpected text outside SVG")? },
+            _ => (),
+        }
+    }
+    fault.need(stack.is_empty() && !layers.is_empty(),"expected a complete SVG containing embedded PNGs")?
+    json.of([("count", json.n(layers.len())), ("layers", json.list(layers))])
+}
+
+priv fn design.cleanup(tmp: str) needs { Sys } { let _ = (try host.remove_tree(tmp)).is_ok() }
+
+pub fn design.run(action: str, input: J) -> J needs { Sys } fails { Stop } {
+    let out = input.word("out")
+    let paths: Vec<str> = []
+    if action == "svg" {
+        let msg = "expected layers and out"
+        fault.need(surfaces.fields(input, ["layers","out"]) && input.is_text_at("out"), msg)?
+        paths = fault.some(job.texts(input.copy_at("layers")), msg)?
+        fault.need(words.lower(host.extension(out) ?? "") == "svg","expected .svg output")?
+    } else if action == "layers" {
+        fault.need(surfaces.fields(input, ["source","out"]) && input.is_text_at("out") && input.is_text_at("source"),"expected source and out")?
+    } else { fail fault.stop("expected design svg or design layers") }
+    fault.need(!out.is_empty() && out != "/","missing output path")?
+    fault.need(!host.try_exists(out)?,"output already exists")?
+    let tmp = host.join(host.parent(out),".gflow-design-${host.uuid()?.text()}")
+    host.make_dir(tmp)?
+    defer design.cleanup(tmp)
+    let stage = host.join(tmp,"result")
+    let result = if action == "svg" { design.compose(stage, paths)? } else { design.extract(stage, input.word("source"), out)? }
+    fault.ctx(try host.publish(stage, out),"cannot publish design output")?
+    result.set("origin", json.s("local"))
+    result.set("submitted", json.b(false))
+    result.set("path", json.s(out))
+    result
+}

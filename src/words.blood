@@ -1,0 +1,81 @@
+namespace bloodflow
+
+pub fn words.lower(t: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let raw: [u8] = t
+    for c in raw { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn words.upper(t: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let raw: [u8] = t
+    for c in raw { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Whether `t` holds a C0 or C1 control character or DEL.
+pub fn words.has_control(t: str) -> bool {
+    for c in t.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+pub fn words.is_blank(raw: [u8]) -> bool {
+    for c in raw {
+        if !(c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12) { return false }
+    }
+    true
+}
+
+pub fn words.one_of(t: str, choices: [str]) -> bool {
+    for c in choices { if c == t { return true } }
+    false
+}
+
+/// Space-separated words, skipping empty ones.
+pub fn words.split(t: str) -> Vec<str> {
+    [w.to_owned() for w in std.text.split_views(t, " ") if !w.is_empty()]
+}
+
+pub fn words.hex(raw: [u8]) -> str { std.enc.hex_str(raw) }
+
+priv fn words.matches_alt(arg: [u8], tok: [u8]) -> bool {
+    let at: u64 = 0
+    let len = tok.len()
+    loop {
+        let bar = std.bytes.find_byte(tok, at, len, '|')
+        if std.bytes.eq(arg, tok[at..bar]) { return true }
+        if bar == len { return false }
+        at = bar + 1
+    }
+}
+
+/// Matches command words against a pattern without allocating: `plan|check image|video *` takes
+/// either verb, either mode and any third word. A final `..` takes whatever is left, including nothing.
+pub fn words.like(args: [str], pattern: str) -> bool {
+    let p: [u8] = pattern
+    let len = p.len()
+    let at: u64 = 0
+    let idx: u64 = 0
+    loop {
+        while at < len && p[at] == ' ' { at += 1 }
+        if at == len { return idx == args.len() }
+        let end = std.bytes.find_byte(p, at, len, ' ')
+        let tok = p[at..end]
+        if std.bytes.eq(tok, b"..") { return true }
+        if idx >= args.len() { return false }
+        if !std.bytes.eq(tok, b"*") {
+            let arg: [u8] = args[idx]
+            if !words.matches_alt(arg, tok) { return false }
+        }
+        idx += 1
+        at = end
+    }
+}
+
+pub fn words.any(args: [str], patterns: [str]) -> bool {
+    for p in patterns { if words.like(args, p) { return true } }
+    false
+}

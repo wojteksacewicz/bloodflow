@@ -1,0 +1,764 @@
+namespace bloodflow
+
+@derive(Eq, Copy)
+pub struct Asset { media_id: std.Uuid, workflow_id: Option<std.Uuid> = .None, bytes: Option<u64> = .None }
+pub struct Record { id: std.Uuid, project: std.Uuid, mode: str, aspect: str, count: u64, items: Vec<Asset> }
+
+priv fn Asset.value(a: Asset) -> J {
+    json.of([
+        ("media_id", json.id(a.media_id)),
+        ("workflow_id", if a.workflow_id is .Some(w) { json.id(w) } else { .Null }),
+        ("bytes", if a.bytes is .Some(n) { json.n(n) } else { .Null }),
+    ])
+}
+
+priv fn Record.value(row: Record) -> J {
+    let items: Vec<J> = []
+    for a in row.items { items.push(a.value()) }
+    json.of([
+        ("id", json.id(row.id)),
+        ("project", json.id(row.project)),
+        ("mode", json.s(row.mode)),
+        ("aspect", json.s(row.aspect)),
+        ("count", json.n(row.count)),
+        ("items", json.list(items)),
+    ])
+}
+
+priv fn Record.validate(row: Record) fails { Stop } {
+    let msg = "invalid media catalog"
+    fault.need(row.id != std.Uuid.nil() && row.project != std.Uuid.nil() && is_mode(row.mode) && has_ratio(row.mode == "video", row.aspect) && row.count >= 1 && row.count <= 4 && !row.items.is_empty() && row.items.len() <= row.count, msg)?
+    let seen: Vec<std.Uuid> = []
+    for a in row.items {
+        fault.need(a.media_id != std.Uuid.nil() && a.media_id != row.project && a.workflow_id != .Some(std.Uuid.nil()) && !seen.contains(a.media_id), msg)?
+        seen.push(a.media_id)
+    }
+}
+
+priv fn Record.find(row: Record, v: J, strict: bool) -> Option<Asset> {
+    for a in row.items {
+        if v.is_at("media_id", a.media_id.text()) && ((!strict && !v.has("workflow_id")) || v.copy_at("workflow_id") == a.value().copy_at("workflow_id")) { return .Some(a) }
+    }
+    .None
+}
+
+pub fn Record.check_evidence(row: Record, r: J) fails { Stop } {
+    let expected = row.value()
+    expected.set("requested", json.n(row.count))
+    for k in ["project", "mode", "aspect", "count", "requested"] {
+        fault.need(!r.has(k) || r.copy_at(k) == expected.copy_at(k), "media catalog conflicts with generation $k")?
+    }
+    if r.has("media_id") || r.has("workflow_id") { fault.need(row.items.len() == 1 && row.find(r, false).is_some(), "media catalog conflicts with clip identity")? }
+    let ids: Vec<std.Uuid> = []
+    for a in row.items { ids.push(a.media_id) }
+    ids.sort()
+    for path in ["media_ids", "diagnostics.media_ids"] {
+        if r.at(path) is .Some(list) {
+            let actual: Vec<std.Uuid> = []
+            let msg = "media catalog conflicts with generation IDs"
+            fault.need(list.is_list(), msg)?
+            for v in list.items() { actual.push(fault.some(json.parse_id((v.text() ?? "").to_owned()), msg)?) }
+            actual.sort()
+            fault.need(actual == ids, msg)?
+        }
+    }
+    let seen: Vec<str> = []
+    if r.get("files") is .Some(files) {
+        fault.need(files.is_list(), "invalid result files")?
+        fault.need(files.len() <= row.items.len() && (!r.is_at("state", "complete") || files.len() == row.count) && (!r.is_at("state", "partial") || files.len() < row.count), "media catalog conflicts with result count")?
+        for f in files.items() {
+            if f.has("media_id") || f.has("workflow_id") {
+                fault.need(row.find(f, false).is_some() && !seen.contains(f.word("media_id")), "media catalog conflicts with saved file")?
+                seen.push(f.word("media_id"))
+            }
+        }
+    }
+    if r.get("missing_ids") is .Some(missing) {
+        fault.need(missing.is_list(), "invalid missing IDs")?
+        for v in missing.items() {
+            let key = (v.text() ?? "").to_owned()
+            let id = json.parse_id(key) ?? std.Uuid.nil()
+            fault.need(ids.contains(id) && key == id.text() && !seen.contains(key), "media catalog conflicts with missing IDs")?
+            seen.push(key)
+        }
+    }
+}
+
+priv fn catalog.manifest(dir: str, id: std.Uuid) -> Option<Record> needs { Sys } fails { Stop } {
+    fault.need(host.file_name(dir) == .Some(id.text()) && host.lstat(dir)?.kind is .Dir, "invalid job directory")?
+    let path = "$dir/media.json"
+    let st = match (try host.lstat(path)) { .Ok(s) => s, .Err(e) => if e.is_missing_file() { return .None } else { fail e } }
+    let msg = "invalid media catalog"
+    fault.need(st.kind is .File && st.len <= 65536, msg)?
+    let fd = host.open(path, .ReadNonBlockNoFollow)?
+    defer host.close(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(65537)
+    while fault.io(try std.sys.Fs.read_some(fd, mut bytes))? > 0 { fault.need(bytes.len() <= 65536, msg)? }
+    let v: J = json.parse(bytes) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("invalid media catalog") }
+    fault.need(v.id_at("id") == .Some(id), "wrong job catalog")?
+    let items: Vec<Asset> = []
+    let list = v.copy_at("items")
+    fault.need(list.is_list(), msg)?
+    for a in list.items() {
+        fault.need((a.null_at("workflow_id") || a.id_at("workflow_id").is_some()) && (a.null_at("bytes") || a.uint_at("bytes").is_some()), msg)?
+        items.push(Asset { media_id: fault.some(a.id_at("media_id"), msg)?, workflow_id: a.id_at("workflow_id"), bytes: a.uint_at("bytes") })
+    }
+    let row = Record {id, project: fault.some(v.id_at("project"), msg)?, mode: v.word("mode"), aspect: v.word("aspect"), count: v.uint_at("count") ?? 0, items}
+    row.validate()?
+    .Some(row)
+}
+
+pub fn catalog.read_record(id: std.Uuid) -> Record needs { Sys } fails { Stop } {
+    fault.some(catalog.manifest("${host.home()?}/${id.text()}", id)?, "no recorded IDs for this job, inspect Flow before retrying")?
+}
+
+priv fn catalog.unlink(path: str) needs { Sys } { let _ = (try host.remove(path)).is_ok() }
+
+priv fn catalog.save(dir: str, row: Record) needs { Sys } fails { Stop } {
+    row.validate()?
+    let old = catalog.manifest(dir, row.id)?
+    if old is .Some(prev) {
+        let msg = "conflicting media catalog"
+        fault.need(row.project == prev.project && row.mode == prev.mode && row.aspect == prev.aspect && row.count == prev.count, msg)?
+        for a in prev.items {
+            let item = fault.some(row.find(a.value(), true), msg)?
+            fault.need(a.bytes.is_none() || a.bytes == item.bytes, msg)?
+        }
+    }
+    let tmp = "$dir/${host.uuid()?.text()}.pending"
+    host.write_new(tmp, row.value().encode())?
+    defer catalog.unlink(tmp)
+    if old.is_some() { host.rename(tmp, "$dir/media.json")? } else { host.hard_link(tmp, "$dir/media.json")? }
+    fault.ctx(try host.sync_dir(dir), "media catalog published but durability uncertain")?
+}
+
+pub fn catalog.record_clip(dir: str, id: std.Uuid, project: std.Uuid, aspect: str, asset: Asset) needs { Sys } fails { Stop } {
+    catalog.save(dir, Record {id, project, mode: "video", aspect: aspect.clone(), count: 1, items: [asset]})?
+}
+
+pub fn catalog.record(job: Job, dir: str, items: Vec<Asset>) needs { Sys } fails { Stop } {
+    catalog.save(dir, Record {id: fault.some(job.id, "missing job id")?, project: job.project, mode: if job.duration.is_some() { "video" } else { "image" }, aspect: job.aspect.clone(), count: job.count, items: items.clone()})?
+}
+
+pub fn catalog.cached(dir: str, asset: Asset, mode: str) -> Option<str> needs { Sys } fails { Stop } {
+    let source: Option<str> = .None
+    let extensions: Vec<str> = if mode == "video" { ["mp4"] } else { ["jpg", "png", "webp"] }
+    for ext in extensions {
+        let path = "$dir/${asset.media_id.text()}.$ext"
+        let st = match (try host.lstat(path)) { .Ok(s) => s, .Err(e) => if e.is_missing_file() { continue } else { fail e } }
+        fault.need(st.kind is .File && source.is_none() && (asset.bytes ?? st.len) == st.len, "invalid or ambiguous cached file")?
+        source = .Some(path)
+    }
+    source
+}
+
+pub fn catalog.check_recovery(id: std.Uuid, original: J, delivery: J) needs { Sys } fails { Stop } {
+    let row = catalog.read_record(id)?
+    row.check_evidence(original)?
+    row.check_evidence(delivery)?
+    let files = delivery.copy_at("files")
+    fault.need(files.is_list(), "missing delivery files")?
+    let msg = "invalid delivery receipt"
+    fault.need(delivery.is_at("id", id.text()) && delivery.is_at("project", row.project.text()) && delivery.true_at("recovered") && files.len() == row.items.len() && delivery.is_at("state", output.delivery(files.len(), row.count)), msg)?
+    for f in files.items() { fault.need(f.is_text_at("path") && row.find(f, true).is_some(), msg)? }
+}
+
+pub fn catalog.verify_delivery(id: std.Uuid, report: J, mode: str, project: Option<std.Uuid>, count: Option<u64>) needs { Sys } fails { Stop } {
+    let row = catalog.read_record(id)?
+    if report.get("generation") is .Some(g) { row.check_evidence(g)? } else { row.check_evidence(report)? }
+    let files = report.copy_at("files")
+    fault.need(files.is_list(), "missing delivery files")?
+    fault.need(report.is_at("id", id.text()) && row.mode == mode && (project ?? row.project) == row.project && (count ?? row.count) == row.count && report.is_at("project", row.project.text()) && files.len() > 0 && files.len() <= row.count && report.is_at("state", output.delivery(files.len(), row.count)), "delivery does not match batch row")?
+    let seen: Vec<std.Uuid> = []
+    for f in files.items() {
+        let a = fault.some(row.find(f, true), "unrelated delivery result")?
+        fault.need(!seen.contains(a.media_id), "duplicate delivery result")?
+        seen.push(a.media_id)
+        let src = fault.some(catalog.cached("${host.home()?}/${id.text()}", a, mode)?, "missing cached delivery result")?
+        if f.is_text_at("sha256") { fault.need(media.digest(src)? == f.word("sha256"), "cached result changed")? }
+        else { let _ = media.inspect(src, row.aspect, mode == "video")? }
+        fault.need(f.is_text_at("path"), "missing file path")?
+        if src != f.word("path") { output.verify_copy(src, f.word("path"))? }
+    }
+}
+
+pub fn catalog.classify_partial(mut report: J, items: Vec<Asset>) {
+    if !report.is_at("state", "partial") { return }
+    let files = report.copy_at("files")
+    let missing: Vec<J> = []
+    for a in items {
+        let found = false
+        for f in files.items() { if f.is_at("media_id", a.media_id.text()) { found = true } }
+        if !found { missing.push(json.id(a.media_id)) }
+    }
+    if missing.is_empty() { return }
+    report.set("delivered", json.n(files.len()))
+    report.set("state", json.s("delivery_failed"))
+    report.set("code", json.s("delivery_failed"))
+    report.set("next", json.s("recover"))
+    report.set("missing_ids", json.list(missing))
+    report.set("detail", json.s("known results still need downloading, recover by job ID"))
+}
+
+pub fn catalog.reconcile_partial(id: std.Uuid, mut report: J) needs { Sys } fails { Stop } {
+    let row = catalog.read_record(id)?
+    row.check_evidence(report)?
+    catalog.classify_partial(mut report, row.items)
+}
+
+pub fn catalog.result_counts(mut report: J, count: u64) {
+    if !report.is_at("state", "partial") { return }
+    let files = report.copy_at("files")
+    let n = if files.is_list() { files.len() } else { 0 }
+    report.set("requested", json.n(count))
+    report.set("delivered", json.n(n))
+    report.set("missing", json.n(if n < count { count - n } else { 0 }))
+    if !report.is_at("code", "flow_security_warning") { report.set("code", json.s("partial")) }
+}
+
+priv fn catalog.validated(id: std.Uuid, f: J, export: bool) -> str needs { Sys } fails { Stop } {
+    let dir = "${host.home()?}/${id.text()}"
+    let src = if export {
+        let ext = f.word("ext")
+        fault.need(words.one_of(ext, ["mp4", "png", "jpg", "webp"]), "invalid format")?
+        "$dir/export.$ext"
+    } else {
+        let row = catalog.read_record(id)?
+        let a = fault.some(row.find(f, true), "unknown asset")?
+        fault.some(catalog.cached(dir, a, row.mode)?, "missing cached result")?
+    }
+    fault.need(host.lstat(src)?.kind is .File, "invalid cache")?
+    if f.is_text_at("sha256") { fault.need(media.digest(src)? == f.word("sha256"), "cached result changed")? }
+    else {
+        let actual = media.inspect(src, "", src.ends_with(".mp4"))?
+        for k in ["width", "height"] { fault.need(actual.copy_at(k) == f.copy_at(k), "cached dimensions changed")? }
+    }
+    src
+}
+
+priv fn catalog.matches(path: str, f: J) -> bool needs { Sys } {
+    if !f.is_text_at("sha256") || path.is_empty() { return false }
+    match (try media.digest(path)) { .Ok(hash) => f.is_at("sha256", hash), .Err(_) => false }
+}
+
+pub fn catalog.check_paths(id: std.Uuid, mut report: J) needs { Sys } {
+    let export = report.is_at("operation", "upscale")
+    let files = report.copy_at("files")
+    if !files.is_list() { return }
+    let missing = false
+    let updated: Vec<J> = []
+    for v in files.items() {
+        let f = v.to_owned()
+        let dest = f.word("path")
+        if f.is_obj() && !catalog.matches(dest, f) {
+            let external = f.word("external_path")
+            let fallback: Option<str> = try catalog.validated(id, f, export)
+            if f.null_at("sha256") && fallback is .Some(src) && (try output.verify_copy(src, dest)).is_ok() { updated.push(f)
+                continue }
+            missing = true
+            f.set("original_path", v.copy_at("path"))
+            if external.starts_with("/") && catalog.matches(external, f) {
+                f.set("path", json.s(external))
+                f.set("source", json.s("external"))
+            } else {
+                f.set("path", json.opt(fallback))
+                if fallback.is_some() { f.set("source", json.s("cache")) }
+            }
+        }
+        updated.push(f)
+    }
+    if missing {
+        report.set("files", json.list(updated))
+        report.set("delivery_unavailable", json.b(true))
+        report.set("warning", json.s("saved output missing or changed, check files for verified copies"))
+        if !report.is_at("code", "flow_security_warning") { report.set("next", json.s(if export { "inspect_local_export" } else { "recover" })) }
+        report.set("retry", json.b(false))
+    }
+}
+
+priv fn catalog.receipt(move f: J, a: Asset, out: Option<str>) -> J needs { Sys } fails { Stop } {
+    f.set("media_id", json.id(a.media_id))
+    if a.workflow_id is .Some(w) { f.set("workflow_id", json.id(w)) }
+    if out is .Some(path) {
+        fault.need(f.is_text_at("path"), "missing download")?
+        fault.need(f.is_text_at("ext"), "missing output format")?
+        let dest = output.publish(f.word("path"), path, a.media_id, f.word("ext"))?
+        f.set("path", json.s(dest))
+    }
+    f
+}
+
+pub fn catalog.deliver(files: Vec<J>, items: Vec<Asset>, out: Option<str>) -> Vec<J> needs { Sys } fails { Stop } {
+    fault.need(files.len() == items.len(), "missing download")?
+    let saved: Vec<J> = []
+    let missing: Vec<J> = []
+    for i in 0..files.len() {
+        match (try catalog.receipt(files[i].clone(), items[i], out)) {
+            .Ok(f) => saved.push(f),
+            .Err(e) => { if files.len() == 1 { fail e }
+                missing.push(json.id(items[i].media_id)) },
+        }
+    }
+    if !missing.is_empty() {
+        fail fault.report(json.of([
+            ("state", json.s("delivery_failed")),
+            ("detail", json.s("partial publication, recover to a fresh destination")),
+            ("delivered", json.n(saved.len())),
+            ("files", json.list(saved)),
+            ("missing_ids", json.list(missing)),
+            ("next", json.s("recover")),
+            ("retry", json.b(false)),
+        ]))
+    }
+    saved
+}
+
+priv fn catalog.jobs(project: Option<std.Uuid>, mut damaged: Vec<str>) -> Vec<Record> needs { Sys } fails { Stop } {
+    let root = host.home()?
+    let rows: Vec<Record> = []
+    for e in host.list(root)? {
+        let .Some(id) = json.parse_id(e.name) else { continue }
+        if !(e.kind is .Dir) || !host.try_exists("$root/${e.name}/media.json")? { continue }
+        let .Ok(row) = try catalog.read_record(id) else { damaged.push(id.text())
+            continue }
+        if (project ?? row.project) == row.project { rows.push(row) }
+    }
+    rows.sort_by(|a, b| a.id.cmp(b.id))
+    rows
+}
+
+priv fn catalog.fields(v: J, keys: [str]) fails { Stop } {
+    if !v.is_obj() { fail catalog.type_error(v, if keys.len() == 1 { "struct Library" } else if keys[0] == "repair" { "struct Recover" } else { "struct Download" }) }
+    for k in v.keys() {
+        if !words.one_of(k, keys) {
+            if keys.len() == 1 { fail fault.stop("unknown field `$k`, expected `project`") }
+            let names = std.text.join(keys.to_vec(), "`, `")
+            fail fault.stop("unknown field `$k`, expected one of `$names`")
+        }
+        if v.null_at(k) && !words.one_of(k, ["repair", "id", "media_id"]) { continue }
+        if k == "repair" { if v.copy_at(k).boolean().is_none() { fail catalog.type_error(v.copy_at(k), "a boolean") } }
+        else if words.one_of(k, ["project", "media_id", "id"]) { let _ = catalog.uuid(v.copy_at(k))? }
+        else {
+            if !v.is_text_at(k) { fail catalog.type_error(v.copy_at(k), if k == "mode" { "string or map" } else if k == "out" { "path string" } else { "a string" }) }
+            if k == "mode" && !is_mode(v.word(k)) {
+                let mode = v.word(k)
+                fail fault.stop("unknown variant `$mode`, expected `image` or `video`")
+            }
+        }
+    }
+}
+
+priv fn catalog.library(input: J) -> J needs { Sys } fails { Stop } {
+    if !input.is_null() { catalog.fields(input, ["project"])? }
+    let items: Vec<J> = []
+    let damaged: Vec<str> = []
+    let rows = catalog.jobs(input.id_at("project"), mut damaged)?
+    for row in rows {
+        let dir = "${host.home()?}/${row.id.text()}"
+        for a in row.items {
+            let .Ok(path) = try catalog.cached(dir, a, row.mode) else {
+                if damaged.is_empty() || damaged[damaged.len() - 1] != row.id.text() { damaged.push(row.id.text()) }
+                continue
+            }
+            items.push(json.of([
+                ("id", json.id(row.id)),
+                ("project", json.id(row.project)),
+                ("mode", json.s(row.mode)),
+                ("aspect", json.s(row.aspect)),
+                ("media_id", json.id(a.media_id)),
+                ("workflow_id", a.value().copy_at("workflow_id")),
+                ("path", json.opt(path)),
+            ]))
+        }
+    }
+    let r = json.of([("items", json.list(items)), ("paths_verified", json.b(false))])
+    if !damaged.is_empty() { r.set("damaged_jobs", json.strs(damaged)) }
+    r
+}
+
+pub struct Fetch {
+    dir: str, row: Record, recovery: bool, repair: bool = false, damaged: Vec<str> = [], out: Option<str> = .None,
+    generation: Generation = Generation {}, prior: J = .Null, security: bool = false,
+    files: Vec<J> = [], verified: Vec<Asset> = [], failure: Option<Stop> = .None
+}
+
+priv fn catalog.request(recovery: bool, input: J) -> Fetch needs { Sys } fails { Stop } {
+    let project = input.id_at("project")
+    let out: Option<str> = if input.is_text_at("out") { .Some(input.word("out")) } else { .None }
+    let root = host.home()?
+    if recovery {
+        catalog.fields(input, ["repair", "project", "id", "out"])?
+        let id = fault.some(input.id_at("id"), "missing field `id`")?
+        let row = catalog.read_record(id)?
+        batch.check_media(id, row.mode, row.project, row.count)?
+        fault.need((project ?? row.project) == row.project, "wrong project for job")?
+        return Fetch { dir: "$root/${id.text()}", row, recovery, repair: input.true_at("repair"), out }
+    }
+    catalog.fields(input, ["project", "media_id", "mode", "aspect", "out"])?
+    let media_id = fault.some(input.id_at("media_id"), "missing field `media_id`")?
+    fault.need(project != .Some(std.Uuid.nil()) && media_id != std.Uuid.nil(), "invalid media request")?
+    let damaged: Vec<str> = []
+    let rows = catalog.jobs(project, mut damaged)?
+    let found: Option<Record> = .None
+    for row in rows {
+        for a in row.items {
+            if a.media_id != media_id { continue }
+            fault.need(found.is_none(), "multiple versions or projects, specify project or use recover with a job ID")?
+            let selected = row.clone()
+            selected.count = 1
+            selected.items = [a]
+            found = .Some(selected)
+        }
+    }
+    if found is .Some(row) {
+        fault.need((input.null_at("mode") || input.is_at("mode", row.mode)) && (input.null_at("aspect") || input.is_at("aspect", row.aspect)), "media request conflicts with catalog")?
+        return Fetch {dir: "$root/${row.id.text()}", row, recovery, damaged, out}
+    }
+    let p = fault.some(project, "uncatalogued media requires project")?
+    fault.need(input.is_text_at("mode") && input.is_text_at("aspect"), "uncatalogued media requires mode and aspect")?
+    fault.need(has_ratio(input.is_at("mode", "video"), input.word("aspect")), "invalid aspect")?
+    let dir = root.clone()
+    for part in ["downloads", p.text(), media_id.text()] {
+        dir = host.join(dir, part)
+        match (try host.lstat(dir)) {
+            .Ok(st) => fault.need(st.kind is .Dir, "invalid download storage")?,
+            .Err(e) => if !e.is_missing_file() { fail e },
+        }
+    }
+    let row = Record {id: std.Uuid.nil(), project: p, mode: input.word("mode"), aspect: input.word("aspect"), count: 1, items: [Asset {media_id}]}
+    Fetch {dir, row, recovery, damaged, out}
+}
+
+/// Hold this lock through Fetch.finish, then close it before calling catalog.recovered.
+pub fn catalog.recovery_lock(input: J) -> std.os.Fd needs { Sys } fails { Stop } {
+    let id = catalog.uuid(input.copy_at("id"))?
+    let dir = "${host.home()?}/${id.text()}"
+    fault.need(host.is_dir(dir), "job not found, check the recovery ID")?
+    let fd = host.open_lock("$dir/active")?
+    let locked = try host.try_lock(fd)
+    match move locked {
+        .Ok(true) => return move fd,
+        .Ok(false) => { host.close(move fd)
+            fail fault.report(json.of([
+                ("id", json.id(id)),
+                ("code", json.s("job_active")),
+                ("active", json.b(true)),
+                ("next", json.s("wait")),
+                ("detail", json.s("job still active, wait before recovery")),
+            ])) },
+        .Err(e) => { host.close(move fd)
+            fail e.clone() },
+    }
+}
+
+pub fn catalog.prepare(recovery: bool, mut input: J) -> Fetch needs { Sys } fails { Stop } {
+    let f = catalog.request(recovery, input)?
+    let row = f.row.clone()
+    if row.id != std.Uuid.nil() {
+        let g = batch.generation(f.dir, row.id)?
+        if !g.report.is_null() {
+            if recovery { row.check_evidence(g.report)? }
+            else { catalog.read_record(row.id)?.check_evidence(g.report)? }
+        }
+        f.security = g.report.is_at("code", "flow_security_warning") || security_stop(g.report.word("detail"))
+        if (try host.read_json("${f.dir}/delivery/status.json")) is .Ok(prior) && (!g.warning.is_empty() || (prior.has("generation_digest") && prior.copy_at("generation_digest") == g.digest)) && (try catalog.check_recovery(row.id, g.report, prior)).is_ok() { f.prior = prior }
+        f.generation = g
+    }
+    if input.null_at("project") { input.set("project", json.id(row.project)) }
+    if row.count == 1 && f.out is .Some(path) && host.is_file(path) {
+        fault.need(!host.is_symlink(path), "invalid output")?
+        let _ = output.parent(path)?
+    } else { output.check_copy(f.out, row.count, row.mode == "video")? }
+    f
+}
+
+priv fn Fetch.records(f: Fetch, a: Asset) -> Vec<J> {
+    let records: Vec<J> = []
+    for r in [f.generation.report.copy_at("files"), f.prior.copy_at("files")] {
+        for file in r.items() {
+            if file.is_at("media_id", a.media_id.text()) && file.is_text_at("sha256") { records.push(file.to_owned())
+                break }
+        }
+    }
+    records
+}
+
+priv fn Fetch.restore(f: Fetch, a: Asset, records: Vec<J>) -> Option<J> needs { Sys } fails { Stop } {
+    for v in records {
+        let path = if v.is_text_at("external_path") { v.word("external_path") } else { v.word("path") }
+        if !path.starts_with("/") || host.parent(path) == f.dir { continue }
+        let .Ok(st) = try host.lstat(path) else { continue }
+        if !(st.kind is .File) || (a.bytes ?? st.len) != st.len { continue }
+        let tmp = "${f.dir}/${host.uuid()?.text()}.part"
+        defer catalog.unlink(tmp)
+        host.copy_new(path, tmp)?
+        if !v.is_at("sha256", media.digest(tmp)?) { continue }
+        let checked = media.inspect(tmp, f.row.aspect, f.row.mode == "video")?
+        fault.need(checked.is_at("sha256", v.word("sha256")), "restored file changed")?
+        fault.need(checked.is_text_at("ext"), "missing format")?
+        let ext = checked.word("ext")
+        let dest = "${f.dir}/${a.media_id.text()}.$ext"
+        if catalog.cached(f.dir, Asset {media_id: a.media_id}, f.row.mode)? is .Some(old) { fault.need(old == dest, "conflicting cached format")? }
+        host.rename(tmp, dest)?
+        host.sync_dir(f.dir)?
+        checked.set("path", json.s(dest))
+        return .Some(checked)
+    }
+    .None
+}
+
+priv fn Fetch.cache(f: Fetch, a: Asset, record: J) -> Option<J> needs { Sys } fails { Stop } {
+    let .Some(src) = catalog.cached(f.dir, a, f.row.mode)? else { return .None }
+    let file = if record.is_text_at("ext") && record.uint_at("width").is_some() && record.uint_at("height").is_some() {
+        media.validate_dimensions(record.uint_at("width") ?? 0, record.uint_at("height") ?? 0, f.row.aspect)?
+        json.of([
+            ("width", record.copy_at("width")),
+            ("height", record.copy_at("height")),
+            ("ext", record.copy_at("ext")),
+            ("sha256", json.s(media.digest(src)?)),
+        ])
+    } else { media.inspect(src, f.row.aspect, f.row.mode == "video")? }
+    fault.need(host.extension(src) == .Some(file.word("ext")), "cached format mismatch")?
+    fault.need(record.is_null() || record.copy_at("sha256") == file.copy_at("sha256"), "media bytes differ from recorded result")?
+    file.set("path", json.s(src))
+    .Some(file)
+}
+
+pub struct PendingMedia { asset: Asset, repair: bool, expected: Option<str> }
+
+/// Returns a verified local file or a request for remote media. Skip remote work after a failure or security warning.
+pub fn Fetch.probe(f: Fetch, a: Asset) -> (Option<J>, Option<PendingMedia>) needs { Sys } fails { Stop } {
+    let records = f.records(a)
+    let record = if records.is_empty() { J.Null } else { records[0].clone() }
+    for v in records { fault.need(v.copy_at("sha256") == record.copy_at("sha256"), "conflicting recorded hashes")? }
+    let local = try f.cache(a, record)
+    if local is .Ok(.Some(file)) { return (.Some(file.clone()), .None) }
+    if f.recovery && f.restore(a, records)? is .Some(file) { return (.Some(file), .None) }
+    let repair = !local.is_ok() && f.recovery && f.repair && !record.is_null()
+    if !repair && local is .Err(e) {
+        fail fault.report(json.of([
+            ("code", json.s("cache_damaged")),
+            ("id", json.id(f.row.id)),
+            ("detail", json.s(e.full())),
+            ("next", json.s(if record.is_null() { "inspect_flow" } else { "recover_with_repair" })),
+            ("retry", json.b(false)),
+        ]))
+    }
+    let expected: Option<str> = if record.is_null() { .None } else { .Some(record.word("sha256")) }
+    (.None, .Some(PendingMedia {asset: a, repair, expected}))
+}
+
+priv fn Fetch.replace(f: Fetch, p: PendingMedia, mut file: J, tmp: str) needs { Sys } fails { Stop } {
+    if p.expected is .Some(hash) { fault.need(file.is_at("sha256", hash), "media bytes differ from recorded result")? }
+    if p.repair {
+        let old = fault.some(catalog.cached(f.dir, Asset {media_id: p.asset.media_id}, f.row.mode)?, "missing damaged file")?
+        fault.need(host.extension(old) == host.extension(tmp), "conflicting cached format")?
+        host.rename(tmp, old)?
+        host.sync_dir(f.dir)?
+        file.set("path", json.s(old))
+    }
+}
+
+/// Checks downloaded bytes against the original receipt before replacing damaged media.
+pub fn Fetch.accept(f: Fetch, p: PendingMedia, move file: J) -> J needs { Sys } fails { Stop } {
+    fault.need(file.is_text_at("path"), "missing downloaded path")?
+    let tmp = file.word("path")
+    if (try f.replace(p, mut file, tmp)) is .Err(e) { catalog.unlink(tmp)
+        fail e }
+    file
+}
+
+pub fn Fetch.collect(mut f: Fetch, a: Asset, move result: Result<J, Stop>) fails { Stop } {
+    match move result {
+        .Ok(file) => { f.files.push(file)
+            f.verified.push(a) },
+        .Err(e) => {
+            if security_stop(e.full()) { fail e }
+            if f.failure.is_none() { f.failure = .Some(e) }
+        },
+    }
+}
+
+priv fn Fetch.protect(f: Fetch, mut r: J) {
+    if f.security { r.set("code", json.s("flow_security_warning"))
+        r.set("next", json.s("inspect_flow")) }
+}
+
+priv fn Fetch.external(f: Fetch, file: J, path: str) -> Option<str> needs { Sys } {
+    for files in [f.prior.copy_at("files"), f.generation.report.copy_at("files")] {
+        for v in files.items() {
+            if v.copy_at("media_id") != file.copy_at("media_id") || v.copy_at("sha256") != file.copy_at("sha256") { continue }
+            for k in ["external_path", "path"] {
+                let p = v.word(k)
+                if p.starts_with("/") && p != path && host.is_file(p) { return .Some(p) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn Fetch.save(f: Fetch, move r: J) needs { Sys } fails { Stop } {
+    let dir = "${f.dir}/delivery"
+    host.make_dirs(dir)?
+    let files = r.copy_at("files")
+    let saved: Vec<J> = []
+    for v in files.items() {
+        let file = v.to_owned()
+        fault.need(file.is_text_at("path"), "missing delivered path")?
+        let path = host.canonical(file.word("path"))?
+        if f.out.is_none() && f.external(file, path) is .Some(p) { file.set("external_path", json.s(p)) }
+        file.set("path", json.s(path))
+        saved.push(file)
+    }
+    r.set("files", json.list(saved))
+    r.set("recovered", json.b(true))
+    r.set("generation_digest", f.generation.digest.clone())
+    flow.save(dir, r)?
+}
+
+/// Publishes verified files in order and persists a recovery receipt while the activity lock is held.
+pub fn Fetch.finish(mut f: Fetch) -> Option<J> needs { Sys } fails { Stop } {
+    if f.files.len() != f.row.items.len() && f.failure.is_none() {
+        if !f.security { return .None }
+        f.failure = .Some(fault.stop("inspect Flow before remote recovery"))
+    }
+    if f.failure.clone() is .Some(e) {
+        if f.files.is_empty() && !f.security { fail e }
+        let missing: Vec<J> = []
+        for a in f.row.items {
+            let found = false
+            for b in f.verified { if a.media_id == b.media_id { found = true } }
+            if !found { missing.push(json.id(a.media_id)) }
+        }
+        let files = catalog.deliver(f.files, f.verified, .None)?
+        let r = app.response(Result<J, Stop>.Err(e))
+        if r.is_at("code", "invalid_request") { r.set("code", json.s("delivery_failed")) }
+        if r.null_at("next") { r.set("next", json.s("recover")) }
+        r.set("id", json.id(f.row.id))
+        r.set("state", json.s("delivery_failed"))
+        r.set("delivered", json.n(files.len()))
+        r.set("files", json.list(files))
+        r.set("missing_ids", json.list(missing))
+        r.set("submitted", json.b(false))
+        f.protect(mut r)
+        fail fault.report(r)
+    }
+    let files = match (try catalog.deliver(f.files, f.verified, f.out)) {
+        .Ok(v) => v,
+        .Err(e) => {
+            if !f.security && e.report_of().is_none() { fail e }
+            let r = app.response(Result<J, Stop>.Err(e))
+            r.set("id", json.id(f.row.id))
+            r.set("submitted", json.b(false))
+            f.protect(mut r)
+            fail fault.report(r)
+        },
+    }
+    let state = output.delivery(files.len(), f.row.count)
+    let r = json.of([
+        ("project", json.id(f.row.project)),
+        ("state", json.s(state)),
+        ("files", json.list(files)),
+        ("submitted", json.b(false)),
+        ("retry", json.b(false)),
+    ])
+    if !f.damaged.is_empty() { r.set("damaged_jobs", json.strs(f.damaged)) }
+    f.protect(mut r)
+    if f.recovery {
+        if !f.generation.warning.is_empty() {
+            r.set(f.generation.warning, json.b(true))
+            r.set("generation_state", json.s("submission_uncertain"))
+        }
+        r.set("id", json.id(f.row.id))
+        catalog.result_counts(mut r, f.row.count)
+        if !(try f.save(r.clone())).is_ok() { r.set("status_write_failed", json.b(true)) }
+    }
+    .Some(r)
+}
+
+/// Releases the recovery lock once the receipt is written, then updates the queue.
+priv fn catalog.settle(move fd: std.os.Fd, move result: Result<Option<J>, Stop>) -> Option<J> needs { Sys } fails { Stop } {
+    host.close(move fd)
+    let .Some(r) = fault.pass(move result)? else { return .None }
+    catalog.recovered(mut r)
+    .Some(r)
+}
+
+priv fn catalog.fetch(recovery: bool, mut input: J) -> Option<J> needs { Sys } fails { Stop } {
+    let f = catalog.prepare(recovery, mut input)?
+    let items = f.row.items.clone()
+    for a in items {
+        match (try f.probe(a)) {
+            .Ok(pair) => { let (local, _) = pair
+                if local is .Some(file) { f.collect(a, Result<J, Stop>.Ok(file))? } },
+            .Err(e) => f.collect(a, Result<J, Stop>.Err(e))?,
+        }
+    }
+    f.finish()?
+}
+
+pub fn catalog.recovered(mut result: J) needs { Sys } {
+    if !result.true_at("status_write_failed") && result.id_at("id") is .Some(id) && !(try batch.recovered(id)).is_ok() { result.set("status_write_failed", json.b(true)) }
+}
+
+pub fn catalog.local(args: [str], mut input: J) -> Option<J> needs { Sys } fails { Stop } {
+    if words.like(args, "library") { return .Some(catalog.library(input)?) }
+    if words.like(args, "download") { return catalog.fetch(false, mut input)? }
+    fault.need(words.like(args, "recover"), "unknown catalog operation")?
+    let fd = catalog.recovery_lock(input)?
+    let result = try catalog.fetch(true, mut input)
+    catalog.settle(move fd, move result)?
+}
+
+priv fn Fetch.pull(mut f: Fetch, mut b: Browser, a: Asset) -> Option<J> needs { Sys } fails { Stop } {
+    let (local, pending) = f.probe(a)?
+    if local is .Some(file) { return .Some(file) }
+    let .Some(p) = pending else { return .None }
+    if f.security || f.failure.is_some() { return .None }
+    fault.need(b.project == .Some(f.row.project), "project mismatch")?
+    let source = catalog.locate(mut b, f.row.mode, f.row.project, a)?
+    host.make_dirs(f.dir)?
+    let name = if p.repair { host.uuid()? } else { a.media_id }
+    let file = media.save_result(mut b, source.url, "${f.dir}/${name.text()}.part", f.row.aspect, f.row.mode == "video", source.bytes)?
+    .Some(f.accept(p, file)?)
+}
+
+priv fn catalog.download(mut b: Browser, recovery: bool, mut input: J) -> Option<J> needs { Sys } fails { Stop } {
+    let f = catalog.prepare(recovery, mut input)?
+    let items = f.row.items.clone()
+    for a in items {
+        match (try f.pull(mut b, a)) {
+            .Ok(.Some(file)) => f.collect(a, Result<J, Stop>.Ok(file))?,
+            .Ok(.None) => {},
+            .Err(e) => f.collect(a, Result<J, Stop>.Err(e))?,
+        }
+    }
+    f.finish()?
+}
+
+/// Finds missing files in Flow, checks them against the receipt and saves them.
+pub fn catalog.remote(mut b: Browser, args: [str], mut input: J) -> J needs { Sys } fails { Stop } {
+    if !words.like(args, "recover") { return fault.some(catalog.download(mut b, false, mut input)?, "no media response")? }
+    let fd = catalog.recovery_lock(input)?
+    let result = try catalog.download(mut b, true, mut input)
+    fault.some(catalog.settle(move fd, move result)?, "no media response")?
+}
+
+priv fn catalog.type_error(value: J, expected: str) -> Stop {
+    let literal = value.show()
+    let kind = match value {
+        .Null => "null",
+        .Str { .. } => "string $literal",
+        .U { .. } | .I { .. } => "integer `$literal`",
+        .F { .. } => "floating point `$literal`",
+        .Bool { .. } => "boolean `$literal`",
+        .List { .. } => "sequence",
+        .Obj { .. } => "map",
+    }
+    fault.stop("invalid type: $kind, expected $expected")
+}
+
+priv fn catalog.uuid(value: J) -> std.Uuid fails { Stop } {
+    let .Some(raw) = value.text() else { fail catalog.type_error(value, "a formatted UUID string") }
+    fault.ctx(try storage.uuid(raw), "UUID parsing failed")?
+}

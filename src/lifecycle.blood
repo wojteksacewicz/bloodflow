@@ -1,0 +1,161 @@
+namespace bloodflow
+
+pub fn lifecycle.update(args: [str]) -> J needs { Sys } fails { Stop } {
+    fault.need(args.len() == 0 || words.like(args, "--check"), "usage: bloodflow update [--check]")?
+    fail fault.stop("bloodflow has no published releases yet")
+}
+
+priv fn lifecycle.stop() needs { Sys } {
+    let _ = worker.send(["stop"], .Null, .None, []) catch { Stop { .. } => J.Null }
+}
+
+pub fn lifecycle.logout() -> J needs { Sys } fails { Stop } {
+    fault.need(std.sys.Stdio.is_tty(0), "logout requires an interactive terminal")?
+    lifecycle.stop()
+    let root = host.home()?
+    let fd = host.open_lock("$root/lock")?
+    defer host.close(move fd)
+    fault.need(host.try_lock(fd)?, "Flow profile busy, finish login or wait for the current job: lock acquisition failed because the operation would block")?
+    fault.need(!host.is_symlink("$root/profile/SingletonLock"), "profile open in another browser")?
+    let exists = host.try_exists("$root/profile")?
+    if exists { host.remove_tree("$root/profile")? }
+    json.of([("logged_out", json.b(true)), ("profile_removed", json.b(exists)), ("data_preserved", json.b(true))])
+}
+
+priv fn lifecycle.entries(dir: str) -> Vec<std.sys.DirEntry> needs { Sys } {
+    match (try host.list(dir)) { .Ok(v) => v, .Err(_) => [] }
+}
+
+priv fn lifecycle.size(path: str) -> u64 needs { Sys } {
+    let .Ok(st) = try host.lstat(path) else { return 0 }
+    if st.kind is .File { return st.len }
+    let size: u64 = 0
+    if st.kind is .Dir {
+        for e in lifecycle.entries(path) { size += lifecycle.size("$path/${e.name}") }
+    }
+    size
+}
+
+priv fn lifecycle.busy(dir: str) -> bool needs { Sys } {
+    let .Ok(fd) = try host.open("$dir/active", .WriteOnlyNoFollow) else { return false }
+    defer host.close(move fd)
+    match (try host.try_lock(fd)) { .Ok(ok) => !ok, .Err(_) => true }
+}
+
+pub fn lifecycle.clean(args: [str]) -> J needs { Sys } fails { Stop } {
+    let days: u64 = 0
+    let yes = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--yes" { yes = true }
+        else if args[i] == "--older-than" {
+            i += 1
+            fault.need(i < args.len(), "expected day count after --older-than")?
+            let raw = args[i].clone()
+            if raw.ends_with("d") { raw = raw[0..raw.len() - 1].clone() }
+            let error = "invalid --older-than day count"
+            fault.need(!raw.is_empty(), "$error: cannot parse integer from empty string")?
+            if raw.starts_with("+") { raw = raw[1..raw.len()].clone() }
+            fault.need(!raw.is_empty(), "$error: invalid digit found in string")?
+            for c in raw.chars() { fault.need(c >= '0' && c <= '9', "$error: invalid digit found in string")? }
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            days = fault.some(parsed, "$error: number too large to fit in target type")?
+        } else { fail fault.stop("usage: bloodflow clean [--older-than DAYS] [--yes]") }
+        i += 1
+    }
+    let root = host.home()?
+    fault.need(!yes || std.sys.Stdio.is_tty(0), "clean --yes requires an interactive terminal")?
+    let bytes: u64 = 0
+    let count: u64 = 0
+    let now = host.unix_secs()
+    for e in lifecycle.entries(root) {
+        if json.parse_id(e.name).is_none() || !(e.kind is .Dir) { continue }
+        let path = "$root/${e.name}"
+        if lifecycle.busy(path) { continue }
+        let file = "$path/status.json"
+        let .Ok(st) = try host.lstat(file) else { continue }
+        if !(st.kind is .File) || st.len > 1048576 { continue }
+        if days <= 106751991167300 && (days > now / 86400 || st.modified.ns / 1000000000 > (now - days * 86400).to_i64()) { continue }
+        let .Ok(v) = try host.read_json(file) else { continue }
+        if !words.one_of(v.word("state"), ["complete", "refused", "stopped_before_submit", "failed_before_submit", "project_created", "project_named", "uploaded", "cancelled"]) { continue }
+        let size = lifecycle.size(path)
+        if yes && !(try host.remove_tree(path)).is_ok() { continue }
+        bytes += size
+        count += 1
+    }
+    let r = json.of([("dry_run", json.b(!yes)), ("older_than_days", json.n(days))])
+    if yes {
+        r.set("removed_jobs", json.n(count))
+        r.set("freed_bytes", json.n(bytes))
+    } else {
+        r.set("jobs", json.n(count))
+        r.set("bytes", json.n(bytes))
+        r.set("preserved", json.strs(["profile", "batches", "active_jobs", "uncertain_jobs"]))
+        r.set("command", json.s(if days > 0 { "bloodflow clean --older-than $days --yes" } else { "bloodflow clean --yes" }))
+    }
+    r
+}
+
+priv fn lifecycle.media(path: str) -> bool needs { Sys } {
+    for e in lifecycle.entries(path) {
+        if words.one_of(words.lower(host.extension(e.name) ?? ""), ["png", "jpg", "jpeg", "webp", "mp4", "svg"]) { return true }
+    }
+    false
+}
+
+pub fn lifecycle.uninstall(args: [str]) -> J needs { Sys } fails { Stop } {
+    let keep = false
+    let yes = false
+    for a in args {
+        if a == "--yes" { yes = true }
+        else if a == "--keep-media" { keep = true }
+        else { fail fault.stop("usage: bloodflow uninstall [--keep-media] [--yes]") }
+    }
+    let root = host.home()?
+    let exe = fault.ctx(try host.self_path(), "cannot locate bloodflow executable")?
+    let manual: Vec<str> = []
+    let base = host.env("HOME") ?? ""
+    for folder in [".agents", ".claude", ".codex"] {
+        let path = "$base/$folder/skills/bloodflow"
+        if host.is_dir(path) { manual.push("remove optional skill directory: $path") }
+    }
+    let bytes: u64 = 0
+    for e in lifecycle.entries(root) {
+        let path = "$root/${e.name}"
+        if keep && (e.name == "downloads" || (json.parse_id(e.name).is_some() && lifecycle.media(path))) { continue }
+        bytes += lifecycle.size(path)
+    }
+    let r = json.of([("dry_run", json.b(!yes)), ("keep_media", json.b(keep)), ("binary", json.s(exe))])
+    if !yes {
+        r.set("bytes", json.n(bytes))
+        r.set("data_dir", json.s(root))
+        r.set("command", json.s(if keep { "bloodflow uninstall --keep-media --yes" } else { "bloodflow uninstall --yes" }))
+    } else {
+        fault.need(std.sys.Stdio.is_tty(0), "uninstall --yes requires an interactive terminal")?
+        lifecycle.stop()
+        fault.need(!host.is_symlink("$root/profile/SingletonLock"), "profile open in another browser, close it before uninstalling")?
+        if host.try_exists("$root/lock")? {
+            let fd = host.open("$root/lock", .WriteOnlyNoFollow)?
+            defer host.close(move fd)
+            fault.need(host.try_lock(fd)?, "Flow profile busy, wait for the current job before uninstalling: lock acquisition failed because the operation would block")?
+        }
+        for e in lifecycle.entries(root) {
+            fault.need(json.parse_id(e.name).is_none() || !lifecycle.busy("$root/${e.name}"), "active job running, wait or stop jobs before uninstalling")?
+        }
+        if keep {
+            for e in lifecycle.entries(root) {
+                let p = "$root/${e.name}"
+                if e.name == "downloads" || (json.parse_id(e.name).is_some() && lifecycle.media(p)) { continue }
+                if e.kind is .Dir { host.remove_tree(p)? } else { let _ = (try host.remove(p)).is_ok() }
+            }
+        } else { host.remove_tree(root)? }
+        let removed = (try host.remove(exe)).is_ok()
+        if !removed { manual.push("remove executable manually: rm $exe") }
+        r.set("binary_removed", json.b(removed))
+        r.set("uninstalled", json.b(true))
+        r.set("data_removed", json.b(true))
+        r.set("freed_bytes", json.n(bytes))
+    }
+    r.set("manual_cleanup", json.strs(manual))
+    r
+}

@@ -1,0 +1,304 @@
+/// Waits for a submission's results, downloads the originals and checks what arrived.
+namespace bloodflow
+
+/// Every list inside `v`, outermost first, starting with `v` itself.
+pub fn media.walk(v: J) -> Vec<view J> {
+    let out: Vec<view J> = []
+    let next: Vec<view J> = [v]
+    loop {
+        let node: view J = next.pop() catch { NotFound => return out }
+        if node is .List { items } {
+            out.push(node)
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                let child: view J = items[i]
+                next.push(child)
+            }
+        }
+    }
+}
+
+/// The full-size address of an image, or nothing for an address Flow does not own.
+pub fn media.original_image(src: str) -> Option<str> {
+    if src.starts_with("https://flow-content.google/image/") { return .Some(src.clone()) }
+    for prefix in ["https://flow.google.com/asb/", "https://lh3.googleusercontent.com/asb/"] {
+        if !src.starts_with(prefix) { continue }
+        let rest: view str = src[prefix.len()..src.len()]
+        let token: view str = rest[0..rest.find("=") ?? rest.len()]
+        if token.is_empty() { return .None }
+        let raw: [u8] = token
+        for c in raw {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return .None }
+        }
+        return .Some("$prefix$token=s0")
+    }
+    .None
+}
+
+/// The address the signed-in page itself can load.
+pub fn media.browser_image(url: str) -> Option<str> {
+    let .Some(source) = media.original_image(url) else { return .None }
+    .Some(source.replace("https://lh3.googleusercontent.com/asb/", "https://flow.google.com/asb/"))
+}
+
+/// SHA-256 of a regular file as lowercase hex.
+pub fn media.digest(path: str) -> str needs { Sys } fails { Stop } {
+    let fd = host.open(path, .ReadNonBlockNoFollow)?
+    defer host.close(move fd)
+    fault.need(host.stat(path)?.kind is .File, "invalid media file")?
+    let hash = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(131072)
+    loop {
+        buf.clear()
+        if fault.io(try std.sys.Fs.read_some(fd, mut buf))? == 0 { break }
+        hash.update(buf)
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv struct SaveTarget { url: str, temp: str, target: str, aspect: str, size: Option<u64> }
+
+/// Saves one original next to `target`, whose extension becomes the real format. Never overwrites.
+pub fn media.save_result(mut b: Browser, url: str, target: str, aspect: str, video: bool, size: Option<u64>) -> J needs { Sys } fails { Stop } {
+    let temp = host.with_extension(target, "${host.uuid()?.text().replace("-", "")}.part")
+    if video { fault.need(media.is_clip_url(url), "untrusted media URL")? }
+    let spec = SaveTarget { url: url.clone(), temp: temp.clone(), target: target.clone(), aspect: aspect.clone(), size }
+    let result = try { if video { media.download(spec)? } else { media.save_image(mut b, spec)? } }
+    let _ = (try host.remove(temp)).is_ok()
+    fault.pass(move result)?
+}
+
+priv fn media.save_image(mut b: Browser, spec: SaveTarget) -> J needs { Sys } fails { Stop } {
+    let source = fault.some(media.browser_image(spec.url), "invalid Flow image URL")?
+    let data = b.original_bytes(source)?
+    fault.need(!data.is_empty() && (spec.size.is_none() || spec.size == .Some(data.len())), "invalid image length")?
+    host.write_new(spec.temp, data)?
+    media.finalize(spec.temp, spec.target, spec.aspect, false)?
+}
+
+pub fn media.is_clip_url(url: str) -> bool {
+    if !url.starts_with("https://flow-content.google/video/") || url.contains("\"") || url.contains("\\") || words.has_control(url) { return false }
+    for c in url.chars() { if std.text.is_whitespace(c) { return false } }
+    true
+}
+
+/// Fetches a clip with curl, which reads the address from standard input to keep it out of `ps`.
+priv fn media.download(spec: SaveTarget) -> J needs { Sys } fails { Stop } {
+    let fd = host.open_new(spec.temp)?
+    host.close(move fd)
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "--silent", "--fail", "--globoff", "--proto", "=https", "--max-filesize", "268435456", "--max-time", "60", "--config", "-"] { std.sys.arg(mut cmd, arg) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: spec.temp.clone() }, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch {
+        std.sys.IoError { kind, .. } => fail fault.errno(fault.code_of(kind))
+    }
+    let sent = try child.write_all("url = \"${spec.url}\"\n")
+    child.close_stdin()
+    let exit = fault.io(try std.sys.IoChild.wait(move child))?
+    fault.io(move sent)?
+    let len = host.stat(spec.temp)?.len
+    fault.need(exit == .Code { code: 0 } && len > 1024 && (spec.size.is_none() || spec.size == .Some(len)), "download failed or size mismatch")?
+    media.finalize(spec.temp, spec.target, spec.aspect, true)?
+}
+
+priv fn media.finalize(source: str, target: str, aspect: str, video: bool) -> J needs { Sys } fails { Stop } {
+    let verified = media.inspect(source, aspect, video)?
+    let path = host.with_extension(target, verified.word("ext"))
+    let fd = host.open(source, .ReadWriteNoFollow)?
+    let synced = try host.sync(fd)
+    host.close(move fd)
+    fault.pass(move synced)?
+    fault.ctx(try host.hard_link(source, path), "cannot save downloaded media without overwriting existing file")?
+    host.remove(source)?
+    let dir = host.parent(path)
+    if !dir.is_empty() { host.sync_dir(dir)? }
+    verified.set("path", json.s(path))
+    verified
+}
+
+/// Decodes a whole PNG, JPEG or WebP and answers its extension, width and height.
+pub fn media.decode_image(bytes: [u8]) -> (str, u64, u64) fails { Stop } {
+    let header = image.inspect(bytes, image.Caps { max_pixels: 268435456 }) catch { _ => fail fault.stop("invalid image data") }
+    let ext = match header.format { .Png => "png", .Jpeg => "jpg", .Webp => "webp", _ => fail fault.stop("unexpected media format") }
+    let bytes_each = if header.channels == 0 { 4 } else { header.channels.to_u64() }
+    let w = header.w.to_u64()
+    let h = header.h.to_u64()
+    fault.need(w <= 16384 && h <= 16384 && w * h * bytes_each <= 268435456, "invalid image data")?
+    let _ = image.decode(bytes, image.Caps { max_pixels: w * h }) catch { _ => fail fault.stop("invalid image data") }
+    (ext, w, h)
+}
+
+priv fn media.clip_size(target: str) -> (u64, u64) needs { Sys } fails { Stop } {
+    let fd = host.open(target, .Read)?
+    let head = std.bytes.Bytes.with_capacity(8)
+    let got = try std.sys.Fs.read_some(fd, mut head)
+    host.close(move fd)
+    fault.need(fault.io(move got)? >= 8 && std.bytes.eq(head.view_range(4, 8), b"ftyp"), "unexpected clip format")?
+    let cmd = std.sys.command("ffprobe")
+    for arg in ["-f", "mov", "-protocol_whitelist", "file", "-v", "error", "-show_entries", "stream=width,height,codec_name", "-select_streams", "v:0", "-of", "json", target.clone()] { std.sys.arg(mut cmd, arg) }
+    let out = fault.io(try std.sys.Process.run_status(cmd))?
+    let v: J = json.parse(out.stdout) catch { json.Bad.Malformed | json.Bad.Duplicate => fail fault.stop("unexpected clip format") }
+    fault.need(out.status == .Code { code: 0 } && words.one_of(v.word("streams.0.codec_name"), ["h264", "hevc", "av1", "vp9"]), "unexpected clip format")?
+    (fault.some(v.uint_at("streams.0.width"), "missing width")?, fault.some(v.uint_at("streams.0.height"), "missing height")?)
+}
+
+/// Format, size and digest of a finished file. An empty `aspect` accepts any shape.
+pub fn media.inspect(target: str, aspect: str, video: bool) -> J needs { Sys } fails { Stop } {
+    let (ext, w, h) = if video {
+        let (w, h) = media.clip_size(target)?
+        ("mp4", w, h)
+    } else { media.decode_image(host.read(target)?)? }
+    media.validate_dimensions(w, h, aspect)?
+    json.of([("ext", json.s(ext)), ("width", json.n(w)), ("height", json.n(h)), ("sha256", json.s(media.digest(target)?))])
+}
+
+pub fn media.validate_dimensions(w: u64, h: u64, aspect: str) fails { Stop } {
+    fault.need(w > 0 && h > 0, "invalid dimensions")?
+    if aspect.is_empty() { return }
+    let cut = aspect.find(":") ?? aspect.len()
+    fault.need(cut < aspect.len(), "invalid aspect")?
+    let across = std.num.parse_f64(aspect[0..cut]) catch { std.Malformed { .. } => fail fault.stop("invalid float literal") }
+    let down = std.num.parse_f64(aspect[cut + 1..aspect.len()]) catch { std.Malformed { .. } => fail fault.stop("invalid float literal") }
+    let off = w.to_f64() / h.to_f64() / (across / down) - 1.0
+    fault.need(off <= 0.05 && off >= -0.05, "unexpected media aspect")?
+}
+
+priv fn media.refuse(ui: J, seen: bool, replies: u64, matched: bool, mut diag: J) -> Stop {
+    let msg = ui.copy_at("failure")
+    let (reason, text) = if msg.true_at("access") && !msg.true_at("warning") { ("permission_denied", "Flow access denied") }
+        else if msg.true_at("warning") { ("", "security challenge, check Flow before trying again") }
+        else if msg.true_at("daily") { ("model_daily_quota", "Flow daily limit reached") }
+        else if msg.true_at("limit") { ("quota_exceeded", "Flow limit reached") }
+        else if msg.true_at("policy") { ("", "Flow policy refusal") }
+        else if msg.true_at("signin") { ("", "owner login required") }
+        else { ("", "Flow reported an unsuccessful generation (seen=$seen, readable=$replies, matched_submit=$matched, indicators=${msg.show()})") }
+    if reason != "" { diag.set("response", json.of([("reason", json.s(reason)), ("source", json.s("grid"))])) }
+    fault.stop(text)
+}
+
+priv struct Watch { capture: Capture, replies: u64 = 0, seen: bool = false, failure: Option<Stop> = .None, active: u64 }
+
+/// Reads every waiting reply before any is counted, so two submissions can never both look like ours.
+priv fn Watch.drain(mut w: Watch, mut b: Browser, video: bool, mut diag: J) -> Vec<(Vec<J>, Option<str>)> needs { Sys } fails { Stop } {
+    let batches: Vec<(Vec<J>, Option<str>)> = []
+    while !b.responses.is_empty() {
+        for reply in move std.mem.take(mut b.responses) {
+            let http = json.of([("http_status", json.n(reply.status))])
+            let body: J = .Null
+            if reply.status != 403 && reply.status != 0 {
+                match (try b.call("Network.getResponseBody", json.of([("requestId", json.s(reply.id))]))) {
+                    .Ok(v) => { body = v },
+                    .Err(e) => {
+                        if reply.matched || security_stop(e.head()) { w.failure = .Some(e) } else { diag.set("unreadable", http) }
+                        continue
+                    },
+                }
+            }
+            let text = if body.true_at("base64Encoded") { "" } else { body.word("body") }
+            let mine = reply.matched && b.submit_requests == 1
+            let issue: J = .Null
+            let asked: Option<str> = if mine { reply.rpc } else { .None }
+            let decoded = try diagnostics.inspect(text, reply.status, asked, InspectOptions { video, prior: w.seen || w.failure.is_some() }, mut issue)
+            if !issue.is_null() { issue.set("matched_submit", json.b(mine)) }
+            let frames: Vec<J> = match (move decoded) {
+                .Ok(v) => v,
+                .Err(e) => {
+                    let stop = security_stop(e.head())
+                    diag.set(if stop || reply.matched { "response" } else { "unattributed_response" }, issue)
+                    if stop { fail e }
+                    if reply.matched { w.failure = .Some(e) }
+                    continue
+                },
+            }
+            if !issue.is_null() {
+                if reply.matched && issue.is_text_at("rpc") && reply.rpc == .Some(issue.word("rpc")) {
+                    diag.set("response", issue)
+                    w.failure = .Some(fault.stop("Flow operation failed, check job status"))
+                } else { diag.set("unattributed_response", issue) }
+            }
+            if frames.is_empty() {
+                let op = diagnostics.operation(reply.rpc ?? "")
+                if op != "" && diagnostics.matches_mode(op, video) {
+                    http.set("operation", json.s(op))
+                    diag.set("unreadable", http)
+                    w.seen = true
+                }
+                continue
+            }
+            w.seen = true
+            w.replies += 1
+            diag.set("replies", json.n(w.replies))
+            batches.push((frames, if reply.matched { reply.rpc } else { .None }))
+        }
+    }
+    batches
+}
+
+/// Follows a submission to its files. `before` is the grid as it was, `grid` the page's grid reader.
+pub fn media.collect(mut b: Browser, j: Job, dir: str, before: J, mut diag: J, grid: str) -> J needs { Sys } fails { Stop } {
+    let start = host.now()
+    let video = j.duration.is_some()
+    let w = Watch { capture: Capture.new(j, before)?, active: start }
+    w.capture.report(mut diag)
+    let limit: u64 = if video { 600000 } else { 180000 }
+    let reads: u64 = 0
+    let from_grid = false
+    while host.since_ms(start) < limit {
+        b.await_reply(if video { 1500 } else { 800 })?
+        reads += 1
+        diag.set("grid_reads", json.n(reads))
+        let looked = try b.read_grid(grid)
+        let batches = w.drain(mut b, video, mut diag)?
+        if looked is .Err(e) && security_stop(e.head()) { fail e.clone() }
+        fault.need(b.submit_requests <= 1, "ambiguous submit requests, inspect Flow")?
+        if !batches.is_empty() { w.active = host.now() }
+        let known = w.capture.metadata()
+        for (frames, rpc) in move batches { w.capture.observe(frames, if b.submit_requests == 1 { rpc } else { .None })? }
+        let found = w.capture.metadata()
+        w.capture.report(mut diag)
+        if known != found { catalog.record(j, dir, found)? }
+        if move std.mem.replace(mut w.failure, Option<Stop>.None) is .Some(e) { fail e }
+        let ui = fault.pass(move looked)?
+        if (ui.uint_at("failed") ?? 0) > (before.uint_at("failed") ?? 0) { fail media.refuse(ui, w.seen, w.replies, w.capture.matched(), mut diag) }
+        if w.capture.grid(ui)? { from_grid = true }
+        let quiet = ui.uint_at("pending") == .Some(0)
+        if !quiet { w.active = host.now() }
+        if w.capture.complete() || w.capture.needs_editor(host.since_ms(w.active) >= 20000) { break }
+        fault.need(host.since_ms(start) < 16000 || w.capture.matched() || !quiet, "no matched submit response, inspect Flow before retrying")?
+    }
+    fault.need(b.submit_requests == 1, "ambiguous submit count, inspect Flow")?
+    if w.capture.needs_editor(true) {
+        diag.set("phase", json.s("editor_recovery"))
+        w.capture.recover_video(mut b)?
+        w.capture.report(mut diag)
+        catalog.record(j, dir, w.capture.metadata())?
+        diag.set("editor_recovery", json.b(true))
+    }
+    diag.set("phase", json.s("download"))
+    let results = w.capture.finish()?
+    let waited = host.since_ms(start)
+    let files: Vec<J> = []
+    let saved: Vec<Asset> = []
+    for (asset, url) in results {
+        match (try media.save_result(mut b, url, host.join(dir, "${asset.media_id.text()}.part"), j.aspect, video, asset.bytes)) {
+            .Ok(file) => {
+                files.push(file)
+                saved.push(asset)
+            },
+            .Err(e) => {
+                if !files.is_empty() { diag.set("saved_files", json.list(catalog.deliver(files, saved, .None)?)) }
+                fail e
+            },
+        }
+    }
+    diag.set("phase", json.s("publish"))
+    let outputs = catalog.deliver(files, saved, j.out)?
+    let report = json.of([
+        ("id", if j.id is .Some(id) { json.id(id) } else { .Null }), ("grid_recovery", json.b(from_grid)), ("result_wait_ms", json.n(waited)),
+        ("download_ms", json.n(host.since_ms(start) - waited)), ("state", json.s(output.delivery(outputs.len(), j.count))),
+        ("files", json.list(outputs)), ("retry", json.b(false)),
+    ])
+    catalog.classify_partial(mut report, w.capture.metadata())
+    if report.is_at("state", "delivery_failed") { fail fault.report(report) }
+    report
+}

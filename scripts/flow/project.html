@@ -1,0 +1,112 @@
+<!doctype html><meta charset="utf-8"><title>Flow</title>
+<style>
+body{margin:0;font:14px sans-serif}[hidden]{display:none!important}
+#grid{height:260px;overflow:auto}
+flow-image-tile,flow-video-tile,flow-pending-tile,flow-error-tile{display:inline-block;margin:4px}
+flow-image-tile img,flow-video-tile div{width:120px;height:80px;background:#ccc}
+flow-prompt-box{position:fixed;left:40px;top:640px;display:flex;gap:8px;align-items:center}
+#draft{width:360px;min-height:60px;border:1px solid}.chip-container img,.asset-item img{width:32px;height:32px}
+.cdk-overlay-pane,flow-add-menu-popover-content{position:fixed;left:520px;top:40px;background:#fff;border:1px solid;z-index:20;padding:8px}
+flow-add-menu-popover-content{left:40px;top:320px}#menu,#umenu,#dmenu{left:60px;z-index:30}
+.asset-item-active{outline:2px solid blue}
+</style>
+<header><flow-editable-text><input id="title" value="Untitled"></flow-editable-text>
+<button class="mat-mdc-menu-trigger" onclick="$('umenu').hidden=!$('umenu').hidden"><mat-icon>add</mat-icon></button><span id="detail"></span></header>
+<input type="file" id="file" multiple hidden><div id="grid"></div>
+<flow-prompt-box><button class="add-menu-trigger" onclick="openPicker()"><mat-icon>add</mat-icon></button><span id="slots"></span><div id="draft" contenteditable="true"></div>
+<button class="settings-trigger-button" onclick="toggle()">Settings</button>
+<flow-generate-icon-button><button id="go" disabled><mat-icon>arrow_forward</mat-icon></button></flow-generate-icon-button></flow-prompt-box>
+<div id="panel" class="cdk-overlay-pane" hidden></div><div id="menu" class="cdk-overlay-pane" hidden></div><div id="dmenu" class="cdk-overlay-pane" hidden></div>
+<div id="umenu" class="cdk-overlay-pane" hidden><button role="menuitem" onclick="$('umenu').hidden=true;$('file').click()"><mat-icon>upload</mat-icon>Upload</button></div>
+<script src="/shared.js"></script>
+<script>
+const project=location.pathname.split('/')[2],characters=['Ada']
+const draft=$('draft'),grid=$('grid'),go=$('go')
+const s={kind:'image',model:'Nano Banana 3',thinking:'low',shape:'crop_square',secs:4,size:'1K',count:'x1',mode:'crop_free'}
+const video=()=>s.kind==='videocam'
+const radio=(key,options,icon)=>'<div role="radiogroup">'+options.map(o=>`<button role="radio" aria-checked="${s[key]===o}" onclick="s['${key}']='${o}';draw()">${icon?`<mat-icon>${o}</mat-icon>`:o}</button>`).join('')+'</div>'
+const draw=()=>{
+  const v=video(),nano=s.model.startsWith('Nano')
+  if(v&&nano){s.model='Omni 1.2 Flash';s.shape='crop_16_9';s.size='360p'}
+  if(!v&&!nano){s.model='Nano Banana 3';s.shape='crop_square';s.size='1K'}
+  $('panel').innerHTML=radio('kind',['image','videocam'],1)+(v?radio('mode',['crop_free','chrome_extension'],1):'')+
+    `<button aria-label="Select model family" onclick="$('menu').hidden=false">${s.model}<mat-icon>arrow_drop_down</mat-icon></button>`+
+    (v?'':radio('thinking',['low','medium','high']))+radio('shape',v?['crop_16_9','crop_9_16']:['crop_square','crop_16_9','crop_9_16','crop_landscape','crop_portrait'],1)+
+    (v?`<flow-duration-slider><input type="range" min="0" max="12" step="1" value="${s.secs-3}" oninput="s.secs=+this.value+3;this.nextElementSibling.textContent=s.secs+' s'"><span class="duration-slider-value">${s.secs} s</span></flow-duration-slider>`:'')+
+    radio('size',v?['360p','720p']:['1K','2K'])+radio('count',['x1','x2','x3','x4'])+
+    `<flow-credit-cost-label class="settings-credit-cost">Generating will use ${v?10*+s.count[1]:0} credits</flow-credit-cost-label>`
+  $('menu').innerHTML=(v?['Omni 1.2 Flash','Veo 4']:['Nano Banana 3','Nano Banana Pro']).map(m=>`<button role="menuitem" onclick="s.model='${m}';$('menu').hidden=true;draw()">${m}</button>`).join('')
+  const bound=$('slots').querySelectorAll('.chip-container').length
+  $('slots').querySelectorAll('.empty-chip').forEach(e=>e.remove())
+  if(v&&s.mode==='crop_free')for(let i=bound;i<2;i++)$('slots').insertAdjacentHTML('beforeend','<button class="empty-chip" onclick="openPicker(this)">+</button>')
+}
+const toggle=()=>{$('panel').hidden=!$('panel').hidden;draw()}
+const tile=t=>t.video?`<flow-video-tile><div data-media-id="${t.id}" onclick="detail('${t.id}',1)"></div></flow-video-tile>`:
+  `<flow-image-tile><img data-media-id="${t.id}" src="${t.url}" onclick="detail('${t.id}')"><flow-tile-hover-footer><span class="footer-title">${t.title}</span></flow-tile-hover-footer></flow-image-tile>`
+const show=t=>grid.insertAdjacentHTML('afterbegin',tile(t))
+const tiles=async()=>(await fetch('/tiles/'+project)).json()
+let known=[]
+const refresh=async()=>{for(const t of (await tiles()).reverse())if(!known.includes(t.id)){known.push(t.id);show(t)}}
+refresh()
+
+const usable=()=>go.disabled=!draft.innerText.trim()
+draft.oninput=usable
+addEventListener('keydown',e=>{if(e.key==='Escape')for(const id of ['menu','umenu','dmenu'])$(id).hidden=true})
+draft.addEventListener('keydown',e=>{if(e.key==='@'){e.preventDefault();openPicker()}})
+go.onclick=async()=>{
+  const v=video(),prompt=[...draft.childNodes].filter(n=>!n.classList?.contains('mention-chip')).map(n=>n.textContent).join('\n').trim()
+  const refs=[...document.querySelectorAll('.chip-container img')].map(i=>i.getAttribute('src').split('-').pop()).concat([...document.querySelectorAll('.mention-chip')].map(e=>e.textContent))
+  draft.innerText='';go.disabled=true
+  grid.insertAdjacentHTML('afterbegin','<flow-pending-tile>waiting</flow-pending-tile>')
+  const text=await rpc([[v?'YhhmEf':'ogiZ0b',[project,prompt,+s.count[1],s,refs]]])
+  document.querySelector('flow-pending-tile').remove()
+  if(prompt==='limit')grid.insertAdjacentHTML('afterbegin','<flow-error-tile>You reached your limit</flow-error-tile>')
+  if(text.includes('wrb.fr'))await refresh()
+  if(v)setTimeout(()=>rpc([['jwpduf',[project,prompt]]]),300)
+}
+$('file').onchange=async e=>{
+  for(const f of e.target.files){await rpc([['maseQ',[project,f.name]]]);await refresh()}
+}
+$('title').onkeydown=e=>{if(e.key==='Enter')rpc([['o8DA4',[$('title').value]]])}
+
+const openPicker=async slot=>{
+  const at=document.createElement('flow-add-menu-popover-content')
+  at.innerHTML='<input type="text"><div></div>'
+  document.body.append(at)
+  const input=at.firstChild,list=at.lastChild,rows=[...(await tiles()).filter(t=>!t.video),...characters.map(name=>({title:name,character:1}))]
+  let active=0,found=[]
+  const paint=()=>{
+    found=rows.filter(r=>r.title.toLowerCase().includes(input.value.trim().toLowerCase()))
+    active=Math.min(active,Math.max(found.length-1,0))
+    list.innerHTML=found.map((r,i)=>`<button role="option" class="asset-item ${i===active?'asset-item-active':''}">${r.url?`<img src="${r.url}">`:''}<span class="asset-title">${r.title}</span></button>`).join('')
+    list.querySelectorAll('button').forEach((b,i)=>b.onclick=()=>{if(slot)commit(found[i])})
+  }
+  const commit=r=>{
+    at.remove()
+    const chip=r.url&&`<button class="chip-container"><img src="${r.url}"></button>`
+    if(slot)slot.outerHTML=chip
+    else if(chip)$('slots').insertAdjacentHTML('beforeend',chip)
+    else draft.insertAdjacentHTML('beforeend',`<span class="mention-chip" data-reference-type="entity" data-entity-id="${r.title}">${r.title}</span>`)
+    usable()
+  }
+  input.oninput=paint
+  input.onkeydown=e=>{
+    if(e.key==='ArrowDown'){active=Math.min(active+1,found.length-1);paint()}
+    if(e.key==='ArrowUp'){active=Math.max(active-1,0);paint()}
+    if(e.key==='Enter'&&found[active])commit(found[active])
+  }
+  paint()
+}
+
+const detail=(id,clip)=>{
+  history.pushState(null,'','/project/'+project+'/edit/'+id)
+  $('detail').innerHTML='<button onclick="$(\'dmenu\').hidden=false"><mat-icon>download</mat-icon></button>'
+  const offers=clip?[['720p','Original size'],['1080p','Free'],['4K','50 credits']]:[['1K','Original size'],['2K','Free'],['4K','Upscaled']]
+  $('dmenu').innerHTML=offers.map(([size,text])=>`<button role="menuitem" onclick="save('${size}','${id}')">${size} ${text}</button>`).join('')
+}
+const save=(size,id)=>{
+  $('dmenu').hidden=true
+  const a=document.createElement('a')
+  a.href='/export/'+size+'/'+id;a.download='';document.body.append(a);a.click()
+}
+</script>

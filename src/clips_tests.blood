@@ -1,0 +1,83 @@
+namespace bloodflow
+
+priv fn clips.message(rpc: str, workflow: std.Uuid, model: str, repeat: bool, aspect: u64) -> J {
+    let entry = json.list([json.list([.Null, json.id(workflow)]), .Null, json.s(model), json.n(aspect)])
+    let payload = json.list([json.list([entry])])
+    let f = json.list([json.s(rpc), json.s(payload.show()), .Null, json.s("generic")])
+    let frames = if repeat { json.list([f.clone(), f]) } else { json.list([f]) }
+    let raw = json.list([frames]).show().replace("[","%5B").replace("]","%5D").replace("+","%2B")
+    json.of([("method", json.s("POST")), ("url", json.s("https://flow.google.com/_/Flow/data/batchexecute?rpcids=$rpc")), ("postData", json.s("f%2Ereq=$raw"))])
+}
+
+test "clip guard releases exactly one matching operation and workflow" {
+    let p = app.uuid("11111111-1111-4111-8111-111111111111")?
+    let m = app.uuid("22222222-2222-4222-8222-222222222222")?
+    let w = app.uuid("33333333-3333-4333-8333-333333333333")?
+    for (extend, key, wrong) in [(true,"macaron_cookie_extend_4s","macaron_cookie_edit"), (false,"macaron_cookie_edit","macaron_cookie_extend_4s")] {
+        let g = Guard { project: p, media: m, duration: if extend { .Some(4) } else { .None } }
+        let rpc = g.rpc()
+        let valid = clips.message(rpc, w, key, false, 2)
+        assert !clips.allows(mut g, valid)
+        g.expected = .Some(w)
+        for msg in [clips.message(rpc, m, key, false, 2), clips.message(rpc, w, key, true, 2), clips.message(rpc, w,"macaron_cookie_extend_5s", false, 2),
+            clips.message(rpc, w, wrong, false, 2), clips.message(rpc, w, key, false, 3), clips.message(rpc, w,"${key}X", false, 1)] {
+            assert !clips.allows(mut g, msg)
+        }
+        for other in ["YhhmEf","ogiZ0b","p0UkFb","SPrCad","b7qELb","rqZuUc"] {
+            assert !clips.allows(mut g, clips.message(other, w, key, false, 2))
+        }
+        let invalid = valid.clone()
+        invalid.set("url", json.s("?rpcids=$rpc%2Cother"))
+        assert !clips.allows(mut g, invalid)
+        invalid.set("url", valid.copy_at("url"))
+        invalid.set("postData", json.s("${valid.word("postData")}&f.req=bad"))
+        assert !clips.allows(mut g, invalid)
+        assert g.released.is_none()
+        assert clips.allows(mut g, clips.message("jwpduf", m, key, false, 2))
+        assert g.released.is_none()
+        assert clips.allows(mut g, valid)
+        assert g.released == .Some("16:9")
+        assert !clips.allows(mut g, valid)
+        g.released = .None
+        assert clips.allows(mut g, clips.message(rpc, w,"${key}_variant", false, 1))
+        assert g.released == .Some("9:16")
+    }
+}
+
+priv fn clips.record(g: Guard, workflow: std.Uuid, status: u64) -> J {
+    let info = json.list([.Null, .Null, .Null, .Null, .Null, .Null, .Null, .Null, json.list([json.n(status)])])
+    json.list([json.id(workflow), json.id(g.project), json.id(g.media), .Null, .Null, info, .Null, json.list([json.list([])])])
+}
+
+priv fn clips.frame(g: Guard, workflow: std.Uuid, status: u64, submit: bool) -> J {
+    json.list([json.s("wrb.fr"), json.s(if submit { g.rpc() } else { "jwpduf" }), json.s(clips.record(g, workflow, status).show())])
+}
+
+test "extension retains media but progresses only on the accepted workflow" {
+    let p = app.uuid("11111111-1111-4111-8111-111111111111")?
+    let m = app.uuid("22222222-2222-4222-8222-222222222222")?
+    let current = app.uuid("33333333-3333-4333-8333-333333333333")?
+    let older = app.uuid("44444444-4444-4444-8444-444444444444")?
+    let next = app.uuid("55555555-5555-4555-8555-555555555555")?
+    let g = Guard { project: p, media: m, duration: .Some(4), expected: .Some(current) }
+    let versions = json.list([clips.record(g, older, 3), clips.record(g, current, 3)])
+    assert (try clips.selected(json.list([versions.clone(), .Null]), g)).is_err()
+    let head = json.list([json.id(m), .Null, .Null, json.list([.Null, .Null, .Null, .Null, json.id(current)])])
+    assert clips.selected(json.list([versions, json.list([head])]), g)? == .Some(current)
+    let statuses: Vec<u64> = [2, 6]
+    for status in statuses {
+        let state = ClipProgress {}
+        state.advance(clips.frame(g, current, 3, false), g)?
+        assert state.asset.is_none()
+        assert (try state.advance(clips.frame(g, current, status, true), g)).is_err()
+        assert (try state.advance(clips.frame(g, next, 8, true), g)).is_err()
+        state.advance(clips.frame(g, next, status, true), g)?
+        assert (try state.advance(clips.frame(g, next, status, true), g)).is_err()
+        state.advance(clips.frame(g, current, 3, false), g)?
+        assert !state.done
+        state.advance(clips.frame(g, next, 3, false), g)?
+        assert state.done
+        let a = fault.some(state.asset,"missing result")?
+        assert a.workflow_id == .Some(next) && a.media_id == m
+    }
+}

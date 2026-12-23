@@ -1,0 +1,20 @@
+namespace bloodflow
+
+fn inner(ok: bool) -> str fails { Stop } {
+    if ok { "fine" } else { fail fault.errno(2) }
+}
+
+fn once(n: u64) -> str fails { Stop } { fault.ctx(try inner(false), "part[$n]")? }
+
+fn pushed(key: str) -> Vec<str> fails { Stop } {
+    let out: Vec<str> = []
+    for i in 0..1 { out.push(fault.ctx(try inner(false), "missing at $key[$i]")?) }
+    out
+}
+
+test "context wraps the cause everywhere it is used" {
+    let a = match (try once(3)) { .Ok(_) => "", .Err(e) => e.full() }
+    assert a == "part[3]: No such file or directory (os error 2)"
+    let b = match (try pushed("refs")) { .Ok(_) => "", .Err(e) => e.full() }
+    assert b == "missing at refs[0]: No such file or directory (os error 2)"
+}

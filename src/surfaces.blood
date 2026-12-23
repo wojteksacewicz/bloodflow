@@ -1,0 +1,57 @@
+namespace bloodflow
+
+pub fn surfaces.fields(v: J, keys: [str]) -> bool {
+    if !v.is_obj() { return false }
+    for k in v.keys() { if !words.one_of(k, keys) { return false } }
+    true
+}
+
+pub fn surfaces.target(v: J, msg: str) -> (std.Uuid, std.Uuid) fails { Stop } {
+    fault.need((v.null_at("id") || v.id_at("id").is_some()) && (!v.has("max_credits") || (v.uint_at("max_credits") ?? std.u64.MAX) <= 4294967295), msg)?
+    (fault.some(v.id_at("project"), msg)?, fault.some(v.id_at("media_id"), msg)?)
+}
+
+pub fn surfaces.requirements(mut plan: J, move missing: Vec<str>, budget: bool) needs { Sys } {
+    if budget && plan.uint_at("max_credits") == .Some(0) {
+        missing.push("max_credits")
+        plan.set("next", json.s("set_max_credits"))
+    }
+    plan.set("validated", json.b(missing.is_empty()))
+    plan.set("missing_requirements", json.strs(missing))
+    plan.set("requires_live_check", json.b(true))
+}
+
+pub fn surfaces.script(mut b: Browser, script: str, step: str, data: J, pricing: bool, prefix: str) -> J needs { Sys } fails { Stop } {
+    let extra = if pricing { ", ${scripts.credits_js()}" } else { "" }
+    let v = b.eval("($script)(${json.s(step).show()}, ${data.show()}$extra)")?
+    if v.text_at("error") is .Some(msg) {
+        let found = if prefix == "Flow attachment stopped" { "" } else { browser.describe(v.copy_at("dom")) }
+        let suffix = if found.is_empty() { "" } else { " ($found)" }
+        fail fault.stop("$prefix: $msg$suffix")
+    }
+    v
+}
+
+pub fn surfaces.network(mut b: Browser, upload: bool) needs { Sys } fails { Stop } {
+    let opts = json.of([("maxResourceBufferSize", json.n(8388608)), ("maxTotalBufferSize", json.n(33554432))])
+    if upload { opts.set("maxPostDataSize", json.n(1024)) }
+    let _ = b.call("Network.enable", opts)?
+}
+
+pub fn surfaces.body(mut b: Browser, id: str, plain: bool) -> str needs { Sys } fails { Stop } {
+    let r = b.call("Network.getResponseBody", json.of([("requestId", json.s(id))]))?
+    if plain && r.true_at("base64Encoded") { "" } else { r.word("body") }
+}
+
+pub fn surfaces.frames(text: str, rpc: str) -> Vec<J> {
+    let result: Vec<J> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.starts_with("[") { continue }
+        let .Ok(rows) = try json.parse(t) else { continue }
+        for f in rows.items() {
+            if f.is_list() && f.is_at("0","wrb.fr") && f.is_at("1", rpc) { result.push(f.to_owned()) }
+        }
+    }
+    result
+}

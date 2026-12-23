@@ -1,0 +1,49 @@
+namespace bloodflow
+
+test "activity lock spans durable receipt replacement" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, host.RawFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodflow")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        let fd = flow.activity(dir)?
+        defer host.close(move fd)
+        let other = host.open_lock("$dir/active")?
+        defer host.close(move other)
+        assert !host.try_lock(other)?
+        let report = json.of([("state", json.s("submission_uncertain")), ("retry", json.b(false))])
+        flow.save(dir, report)?
+        assert host.read_json("$dir/status.json")? == report
+        report.set("state", json.s("complete"))
+        flow.save_result(dir, mut report)
+        assert !report.true_at("status_write_failed")
+        assert host.read_json("$dir/status.json")? == report
+        assert !host.try_exists("$dir/pending")?
+        assert host.lstat("$dir/status.json")?.mode & 511 == 384
+        assert !host.try_lock(other)?
+    }
+}
+
+test "clip evidence can add a size but cannot replace a workflow or media ID" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, host.RawFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodflow")?
+        defer tmp.close()?
+        let id = host.uuid()?
+        let project = host.uuid()?
+        let media_id = host.uuid()?
+        let workflow_id = host.uuid()?
+        let dir = host.join(tmp.path(), id.text())
+        host.make_dir(dir)?
+        let asset = Asset { media_id, workflow_id: .Some(workflow_id) }
+        catalog.record_clip(dir, id, project, "16:9", asset)?
+        asset.bytes = .Some(100)
+        catalog.record_clip(dir, id, project, "16:9", asset)?
+        let saved = host.read_json("$dir/media.json")?
+        assert saved.uint_at("items.0.bytes") == .Some(100)
+        asset.workflow_id = .Some(host.uuid()?)
+        assert !(try catalog.record_clip(dir, id, project, "16:9", asset)).is_ok()
+        asset.workflow_id = .Some(workflow_id)
+        asset.media_id = host.uuid()?
+        assert !(try catalog.record_clip(dir, id, project, "16:9", asset)).is_ok()
+        assert host.read_json("$dir/media.json")? == saved
+    }
+}

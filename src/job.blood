@@ -1,0 +1,229 @@
+namespace bloodflow
+
+pub struct Job {
+    digests: Vec<str> = [],
+    batch_id: Option<std.Uuid> = .None,
+    project: std.Uuid = std.Uuid.nil(),
+    prompt: str = "",
+    model: str = "",
+    aspect: str = "",
+    resolution: Option<str> = .None,
+    thinking: Option<str> = .None,
+    count: u64 = 1,
+    refs: Vec<str> = [],
+    frames: Vec<str> = [],
+    duration: Option<u64> = .None,
+    id: Option<std.Uuid> = .None,
+    max_credits: u64 = 0,
+    ref_ids: Vec<std.Uuid> = [],
+    frame_ids: Vec<std.Uuid> = [],
+    characters: Vec<str> = [],
+    out: Option<str> = .None,
+}
+
+/// SHA-256 of every frame and reference in order, reading each file once.
+pub fn Job.validate_files(j: Job, mut seen: std.SecureMap<str, str>) -> Vec<str> needs { Sys } fails { Stop } {
+    let out = Vec.with_capacity<str>(j.frames.len() + j.refs.len())
+    for path in j.frames {
+        if seen.get_view(path) is .Some(d) {
+            out.push(d.to_owned())
+            continue
+        }
+        let digest = assets.validate_reference(path)?
+        seen.insert(path.clone(), digest.clone())
+        out.push(digest)
+    }
+    for path in j.refs {
+        if seen.get_view(path) is .Some(d) {
+            out.push(d.to_owned())
+            continue
+        }
+        let digest = assets.validate_reference(path)?
+        seen.insert(path.clone(), digest.clone())
+        out.push(digest)
+    }
+    out
+}
+
+pub fn Job.validate_project(j: Job, project: std.Uuid) fails { Stop } {
+    fault.need(!j.ref_ids.contains(project) && !j.frame_ids.contains(project), "project ID is not a media ID")?
+}
+
+/// Whether the job names assets that only exist in one Flow project.
+pub fn Job.bound(j: Job) -> bool {
+    !j.ref_ids.is_empty() || !j.characters.is_empty() || !j.frame_ids.is_empty()
+}
+
+pub fn job.texts(v: J) -> Option<Vec<str>> {
+    if !v.is_list() { return .None }
+    let out: Vec<str> = []
+    for x in v.items() {
+        let .Some(t) = x.text() else { return .None }
+        out.push(t.to_owned())
+    }
+    .Some(out)
+}
+
+priv fn job.ids(v: J) -> Option<Vec<std.Uuid>> {
+    let .Some(raw) = job.texts(v) else { return .None }
+    let out: Vec<std.Uuid> = []
+    for t in raw {
+        let .Some(id) = json.parse_id(t) else { return .None }
+        out.push(id)
+    }
+    .Some(out)
+}
+
+priv struct Raw {
+    job: Job = Job {},
+    model: Option<str> = .None,
+    aspect: Option<str> = .None,
+    count: Option<u64> = .None,
+}
+
+/// Reads one field into `r`, answering whether its name and type are right.
+priv fn job.field(mut r: Raw, key: str, v: J) -> bool {
+    let none = v.is_null()
+    let small: Option<u64> = match v.uint() { .Some(n) if n < 256 => .Some(n), _ => .None }
+    match key {
+        "project" => {
+            let .Some(id) = json.parse_id((v.text() ?? "").to_owned()) else { return false }
+            r.job.project = id
+        },
+        "id" => {
+            let id = json.parse_id((v.text() ?? "").to_owned())
+            if id.is_none() && !none { return false }
+            r.job.id = id
+        },
+        "prompt" => {
+            let .Some(t) = v.text() else { return false }
+            r.job.prompt = t.to_owned()
+        },
+        "model" | "aspect" | "resolution" | "thinking" | "out" => {
+            if !none && !v.is_text() { return false }
+            let t: Option<str> = match v.text() { .Some(x) => .Some(x.to_owned()), .None => .None }
+            if key == "model" { r.model = t } else if key == "aspect" { r.aspect = t }
+            else if key == "resolution" { r.job.resolution = t } else if key == "thinking" { r.job.thinking = t }
+            else { r.job.out = t }
+        },
+        "count" | "duration" => {
+            if !none && small.is_none() { return false }
+            if key == "count" { r.count = small } else { r.job.duration = small }
+        },
+        "max_credits" => {
+            let .Some(n) = v.uint() else { return false }
+            if n > 4294967295 { return false }
+            r.job.max_credits = n
+        },
+        "refs" | "frames" | "characters" => {
+            let .Some(items) = job.texts(v) else { return false }
+            if key == "refs" { r.job.refs = items } else if key == "frames" { r.job.frames = items } else { r.job.characters = items }
+        },
+        "ref_ids" | "frame_ids" => {
+            let .Some(ids) = job.ids(v) else { return false }
+            if key == "ref_ids" { r.job.ref_ids = ids } else { r.job.frame_ids = ids }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn job.decode(input: J) -> Raw fails { Stop } {
+    if input.get("id") is .Some(v) { fault.need(!v.is_null(), "invalid job id")? }
+    let r = Raw {}
+    for key in input.keys() {
+        let .Some(v) = input.get(key) else { continue }
+        if job.field(mut r, key, v) { continue }
+        let plain = key.len() <= 40
+        for c in key.chars() {
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { plain = false }
+        }
+        fail fault.bad_field(if plain { key.clone() } else { "unknown" })
+    }
+    fault.need(input.has("prompt"), "expected a job object with prompt")?
+    r
+}
+
+pub fn job.batch_row(input: J) -> Job fails { Stop } {
+    let raw = job.decode(input)?
+    let j = raw.job
+    j.count = raw.count ?? 1
+    j
+}
+
+priv fn job.wrong_model(name: str, video: bool) -> bool {
+    let key = words.lower(name)
+    let first = words.split(key.trim())
+    let head = if first.is_empty() { "" } else { first[0].clone() }
+    if video { name == IMAGE_MODEL || key.starts_with("nano banana") } else { name == VIDEO_MODEL || head == "veo" || head == "omni" }
+}
+
+/// Validates a job and returns it with the offline plan that describes it.
+pub fn job.parse(mode: str, input: J, browser_mode: Mode) -> (Job, J) needs { Sys } fails { Stop } {
+    fault.need(is_mode(mode), "expected image or video")?
+    let video = mode == "video"
+    let auto = !input.has("project")
+    let Raw { job: j, model, aspect, count } = job.decode(input)?
+    let nil = std.Uuid.nil()
+    fault.need((auto || j.project != nil) && !j.prompt.trim().is_empty() && j.prompt.len() <= 32000, "invalid project or prompt")?
+    j.prompt = j.prompt.replace("\r\n", "\n").replace("\r", "\n").trim()
+    if j.thinking is .Some(t) { j.thinking = .Some(words.lower(t)) }
+    let refs = j.refs.len() + j.ref_ids.len() + j.characters.len()
+    let frames = j.frames.len() + j.frame_ids.len()
+    fault.need(j.id != .Some(nil) && !j.frame_ids.contains(nil) && !j.ref_ids.contains(nil), "invalid asset or job ID")?
+    for name in j.characters {
+        fault.need(!name.trim().is_empty() && name.len() <= 150 && !words.has_control(name), "invalid character name")?
+    }
+    j.validate_project(j.project)?
+    j.model = match model {
+        .Some(raw) => {
+            let name = request.model(raw)
+            fault.need(!job.wrong_model(name, video), "model does not match generation mode")?
+            name
+        },
+        .None => if video { VIDEO_MODEL } else { IMAGE_MODEL },
+    }
+    fault.need(!j.model.trim().is_empty() && j.model.len() <= 150 && !words.has_control(j.model), "invalid model")?
+    j.aspect = aspect ?? (if video { "16:9" } else { "1:1" })
+    fault.need(has_ratio(video, j.aspect), "invalid aspect, choose one of ${if video { "9:16, 16:9" } else { "9:16, 16:9, 1:1, 4:3, 3:4, 8:1, 4:1, 21:9, 3:2, 5:4, 1:8, 1:4, 2:3, 4:5" }}")?
+    j.count = count ?? 1
+    fault.need(j.count >= 1 && j.count <= 4, "invalid count, expected 1 to 4")?
+    if video {
+        fault.need(j.thinking.is_none() && frames <= 2 && (j.frames.is_empty() || j.frame_ids.is_empty()) && (frames == 0 || refs == 0), "invalid video options")?
+        let secs = j.duration ?? 4
+        j.duration = .Some(secs)
+        fault.need(secs >= 3 && secs <= 15 && (frames != 2 || secs <= 10), "invalid duration, expected 3 to 15 seconds or 3 to 10 for two frames")?
+        fault.need(refs == 0 || !words.lower(j.model).contains("veo") || secs == 8, "Veo references require 8 seconds")?
+    } else {
+        fault.need(frames == 0 && j.duration.is_none() && j.max_credits == 0, "video-only option")?
+        if j.thinking is .Some(t) { fault.need(has_level(t), "invalid thinking, expected low, medium or high")? }
+    }
+    if j.resolution is .Some(raw) {
+        let size = if video { words.lower(raw) } else { words.upper(raw) }
+        let known = has_size(video, size)
+        j.resolution = .Some(size)
+        fault.need(known, "invalid resolution, expected ${if video { "360p or 720p" } else { "1K or 2K" }}")?
+    }
+    fault.need(refs <= (if video { 7 } else { 14 }), "too many references")?
+    j.refs = job.resolve("refs", j.refs)?
+    j.frames = job.resolve("frames", j.frames)?
+    output.check_destination(j.out, j.count, video)?
+    let plan = json.of([
+        ("mode", json.s(mode)), ("browser_mode", json.s(browser_mode.name())),
+        ("project", if auto { .Null } else { json.id(j.project) }),
+        ("model", json.s(j.model)), ("aspect", json.s(j.aspect)), ("count", json.n(j.count)),
+        ("resolution", json.opt(j.resolution)), ("thinking", json.opt(j.thinking)),
+        ("duration", if j.duration is .Some(d) { json.n(d) } else { .Null }),
+        ("refs", json.n(refs)), ("frames", json.n(frames)), ("max_credits", json.n(j.max_credits)),
+        ("submitted", json.b(false)),
+    ])
+    (j, plan)
+}
+
+priv fn job.resolve(key: str, paths: Vec<str>) -> Vec<str> needs { Sys } fails { Stop } {
+    let out: Vec<str> = []
+    for i in 0..paths.len() {
+        out.push(fault.ctx(try host.canonical(paths[i]), "missing reference at $key[$i]")?)
+    }
+    out
+}

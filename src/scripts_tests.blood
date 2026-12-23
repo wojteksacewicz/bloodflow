@@ -1,0 +1,13 @@
+namespace bloodflow
+
+test "embedded compressed scripts match js/ byte for byte" {
+    provide { std.sys.Host } {
+        assert std.sys.Fs.read_text("js/credits.js")? == scripts.credits_js()
+        assert std.sys.Fs.read_text("js/editor.js")? == scripts.editor_js()
+        assert std.sys.Fs.read_text("js/flow.js")? == scripts.flow_js()
+        assert std.sys.Fs.read_text("js/menu.js")? == scripts.menu_js()
+        assert std.sys.Fs.read_text("js/page.js")? == scripts.page_js()
+        assert std.sys.Fs.read_text("js/picker.js")? == scripts.picker_js()
+        assert std.sys.Fs.read_text("js/ready.js")? == scripts.ready_js()
+    }
+}

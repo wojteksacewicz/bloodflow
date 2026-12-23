@@ -1,0 +1,88 @@
+/// The exact Chrome a profile belongs to, so an older or different one cannot damage it.
+namespace bloodflow
+
+@derive(Eq)
+pub struct Pin { path: str, version: str }
+
+priv fn pin.number(text: str) -> Vec<u64> fails { Stop } {
+    let out: Vec<u64> = []
+    for part in text.split(".") {
+        let digits: view str = if part.starts_with("+") { part[1..part.len()] } else { part }
+        let n = std.num.parse_u64(digits) catch { std.Malformed { .. } => fail fault.stop("invalid digit found in string"), std.Overflow { .. } => fail fault.stop("number too large to fit in target type") }
+        fault.need(n <= 4294967295, "number too large to fit in target type")?
+        out.push(n)
+    }
+    fault.need(out.len() == 4, "expected four Chrome version components")?
+    out
+}
+
+priv fn pin.older(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..4 { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+priv fn pin.probe(path: str) -> str needs { Sys } fails { Stop } {
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { kind, .. } => fail fault.errno(fault.code_of(kind)) }
+    fault.need(out.status == .Code { code: 0 }, "Chrome version check failed")?
+    for token in move words.split(out.stdout.replace("\n", " ")) {
+        if (try pin.number(token)).is_ok() { return token }
+    }
+    fail fault.stop("cannot determine exact Chrome version")
+}
+
+priv fn pin.saved(file: str) -> Option<Pin> needs { Sys } fails { Stop } {
+    match (try host.read(file)) {
+        .Err(e) => if e.is_missing_file() { .None } else { fail e },
+        .Ok(raw) => {
+            let v: Option<J> = try json.parse_unique(raw)
+            let known = v ?? J.Null
+            fault.need(known.is_text_at("path") && known.is_text_at("version"), "invalid browser pin")?
+            .Some(Pin { path: known.word("path"), version: known.word("version") })
+        },
+    }
+}
+
+/// The browser to run. `initialize` records it, `upgrade` approves that exact version.
+pub fn pin.resolve(root: str, initialize: bool, upgrade: Option<str>) -> Pin needs { Sys } fails { Stop } {
+    let file = host.join(root, "browser.json")
+    let previous = pin.saved(file)?
+    let path = if host.env("BLOODFLOW_CHROME").is_none() && previous is .Some(p) { p.path.clone() } else {
+        fault.some(host.browser(), "Chrome not found, set BLOODFLOW_CHROME to an absolute executable path")?
+    }
+    fault.need(path.starts_with("/") && host.executable(path), "Chrome not found at pinned location")?
+    path = host.canonical(path)?
+    if previous is .Some(p) && upgrade.is_none() { fault.need(p.path == path, "Chrome path differs from pin, unset BLOODFLOW_CHROME")? }
+    let version = pin.probe(path)?
+    let actual = pin.number(version)?
+    if upgrade is .Some(target) { fault.need(version == target, "expected Chrome $target, found $version")? }
+    if previous is .Some(p) {
+        fault.need(!pin.older(actual, pin.number(p.version)?), "Chrome downgrade blocked from ${p.version} to $version")?
+        fault.need(upgrade.is_some() || version == p.version, "Chrome pinned to ${p.version}, found $version. To approve run bloodflow browser pin $version")?
+    }
+    match (try host.read_text(host.join(root, "profile/Last Version"))) {
+        .Ok(last) => {
+            let used = fault.ctx(try pin.number(last.trim()), "invalid profile Last Version")?
+            fault.need(!pin.older(actual, used), "Chrome downgrade blocked by profile Last Version")?
+        },
+        .Err(e) => if !e.is_missing_file() { fail e },
+    }
+    let found = Pin { path, version }
+    let same = match previous { .Some(p) => p == found, .None => false }
+    if initialize && !same {
+        let tmp = host.join(root, ".browser-${host.uuid()?.text()}")
+        let fields = json.of([("path", json.s(found.path)), ("version", json.s(found.version))])
+        host.write_new(tmp, fields.encode())?
+        host.rename(tmp, file)?
+    }
+    found
+}
+
+pub fn pin.approve(target: str) -> J needs { Sys } fails { Stop } {
+    let _ = pin.number(target)?
+    let lock = browser.lock_profile()?
+    let found = try pin.resolve(host.home()?, true, .Some(target.clone()))
+    pipe.shut(lock)
+    json.of([("chrome_version", json.s(fault.pass(move found)?.version)), ("pinned", json.b(true))])
+}

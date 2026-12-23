@@ -1,0 +1,268 @@
+namespace bloodflow
+
+priv struct ExportJob {
+    project: std.Uuid, media: std.Uuid, id: Option<std.Uuid>, video: bool, size: str,
+    out: Option<str>, cap: u64, unpriced: bool
+}
+
+priv fn ExportJob.billed(j: ExportJob) -> bool { j.video && j.size == "4K" }
+
+priv fn exports.parse(v: J) -> ExportJob needs { Sys } fails { Stop } {
+    let msg = "invalid export request"
+    let (p, m) = surfaces.target(v, msg)?
+    fault.need(surfaces.fields(v, ["project","media_id","id","mode","resolution","out","max_credits","allow_unpriced"]) && is_mode(v.word("mode")) &&
+        (v.null_at("resolution") || v.is_text_at("resolution")) && (v.null_at("out") || v.is_text_at("out")) &&
+        (!v.has("allow_unpriced") || v.copy_at("allow_unpriced").boolean().is_some()), msg)?
+    let nil = std.Uuid.nil()
+    fault.need(p != nil && m != nil && p != m,"invalid export target")?
+    let video = v.is_at("mode","video")
+    let size = words.lower(v.word("resolution"))
+    if size.ends_with("k") { size = words.upper(size) }
+    if !v.null_at("resolution") {
+        fault.need(if video { words.one_of(size, ["720p","1080p","4K"]) } else { words.one_of(size, ["2K","4K","8K"]) },"unsupported export size")?
+    }
+    let out: Option<str> = if v.is_text_at("out") { .Some(v.word("out")) } else { .None }
+    let j = ExportJob { project: p, media: m, id: v.id_at("id"), video, size, out, cap: v.uint_at("max_credits") ?? 0, unpriced: v.true_at("allow_unpriced") }
+    fault.need(j.id != .Some(nil),"invalid export job id")?
+    fault.need(j.billed() || j.cap == 0,"credit_guard: budget only accepted for 4K video")?
+    fault.need(!j.unpriced || !j.billed(),"credit_guard: 4K video always requires a quote")?
+    output.check_destination(j.out, 1, video)?
+    if j.out is .Some(dir) && host.is_dir(dir) {
+        let exts: Vec<str> = if video { ["mp4"] } else { ["png","jpg","webp"] }
+        for ext in exts {
+            let path = host.join(dir,"${m.text()}.$ext")
+            let .Err(e) = try host.lstat(path) else { fail fault.stop("export path already exists") }
+            fault.need(e.is_missing_file(),"export path already exists")?
+        }
+    }
+    j
+}
+
+priv fn ExportJob.validate(j: ExportJob, submit: bool) needs { Sys } fails { Stop } {
+    if submit { fault.need(j.id.is_some(),"export requires a unique id UUID")? }
+    fault.need(!j.size.is_empty(),"missing export resolution")?
+    if j.id is .Some(id) { batch.available(id, .None)? }
+    if submit && j.billed() { fault.need(j.cap > 0,"credit_guard: 4K video requires a credit limit")? }
+}
+
+priv fn ExportJob.report(j: ExportJob) -> J {
+    json.of([("operation", json.s("upscale")), ("project", json.id(j.project)), ("media_id", json.id(j.media)),
+        ("mode", json.s(if j.video { "video" } else { "image" })), ("resolution", if j.size.is_empty() { .Null } else { json.s(j.size) }),
+        ("max_credits", json.n(j.cap)), ("id", match j.id { .Some(id) => json.id(id), .None => .Null }),
+        ("submitted", json.b(false)), ("requires_quote", json.b(!j.unpriced)), ("retry", json.b(false))])
+}
+
+pub fn exports.plan(input: J) -> J needs { Sys } fails { Stop } {
+    let j = exports.parse(input)?
+    j.validate(false)?
+    let report = j.report()
+    surfaces.requirements(mut report, request.missing(j.video), j.billed())
+    report
+}
+
+pub fn exports.preflight(input: J, submit: bool) needs { Sys } fails { Stop } {
+    let j = exports.parse(input)?
+    if submit { j.validate(true)? }
+}
+
+priv fn ExportJob.quote(j: ExportJob, options: J) -> J fails { Stop } {
+    let offers = options.copy_at("offers")
+    fault.need(offers.is_list(),"unreadable export menu")?
+    let found: Option<J> = .None
+    for row in offers.items() {
+        if row.is_at("resolution", j.size) {
+            fault.need(found.is_none() && row.true_at("enabled"),"ambiguous or disabled export")?
+            found = .Some(row.to_owned())
+        }
+    }
+    let row = fault.some(move found,"resolution unavailable for this media")?
+    fault.need(row.copy_at("ambiguous") == json.b(false),"credit_guard: ambiguous export price")?
+    if !j.unpriced || !row.null_at("credits") {
+        fault.need((row.uint_at("credits") ?? std.u64.MAX) <= j.cap,"credit_guard: missing or excessive export price")?
+    }
+    row.copy_at("credits")
+}
+
+priv fn exports.menu(mut b: Browser, step: str, spec: J) -> J needs { Sys } fails { Stop } {
+    surfaces.script(mut b, scripts.menu_js(), step, spec, true,"Flow stopped")?
+}
+
+priv fn exports.downloaded(dir: str) -> Option<str> needs { Sys } fails { Stop } {
+    let ready: Option<str> = .None
+    for entry in host.list(dir)? {
+        let path = host.join(dir, entry.name)
+        if entry.name.starts_with(".") || host.extension(path) == .Some("crdownload") { return .None }
+        let s = match (try host.lstat(path)) { .Ok(s) => s, .Err(e) => if e.is_missing_file() { return .None } else { fail e } }
+        fault.need(s.kind is .File && ready.is_none(),"unexpected export files")?
+        if s.len == 0 { return .None }
+        fault.need(s.len >= 1024 && s.len <= 1073741824,"invalid export size")?
+        ready = .Some(path)
+    }
+    ready
+}
+
+priv fn exports.store(j: ExportJob, path: str, dir: str) -> J needs { Sys } fails { Stop } {
+    let file = media.inspect(path,"", j.video)?
+    let w = fault.some(file.uint_at("width"),"missing width")?
+    let h = fault.some(file.uint_at("height"),"missing height")?
+    let min: u64 = match j.size { "720p" => 720, "1080p" => 1080, "2K" => 1920, "4K" => if j.video { 2160 } else { 3840 }, _ => 7680 }
+    fault.need(if j.video { w >= min && h >= min } else { w >= min || h >= min },"export is smaller than requested")?
+    let ext = fault.some(file.text_at("ext"),"missing export format")?
+    let target = host.join(dir,"export.$ext")
+    let fd = host.open(path, .WriteOnlyNoFollow)?
+    defer host.close(move fd)
+    host.sync(fd)?
+    host.hard_link(path, target)?
+    host.remove(path)?
+    file.set("path", json.s(target))
+    file
+}
+
+priv fn exports.submit(mut b: Browser, j: ExportJob, dir: str, stage: str, selection: J, mut report: J) -> J needs { Sys } fails { Stop } {
+    host.make_dir(stage)?
+    let _ = b.call("Page.setDownloadBehavior", json.of([("behavior", json.s("allow")), ("downloadPath", json.s(stage))]))?
+    surfaces.network(mut b, false)?
+    let _ = report.remove("submitted")
+    report.set("state", json.s("submission_uncertain"))
+    flow.save(dir, report)?
+    b.check_before_submit(j.video)?
+    fault.need(exports.menu(mut b,"submit", selection)? == json.b(true),"export submission uncertain")?
+    let start = host.now()
+    let timeout: u64 = if j.video { 300000 } else { 120000 }
+    while host.since_ms(start) < timeout {
+        b.await_reply(150)?
+        let _ = exports.menu(mut b,"watch", report)?
+        let replies = std.mem.replace(mut b.responses, [])
+        for r in replies {
+            fault.need(r.status != 403 && !surfaces.body(mut b, r.id, false)?.contains("PUBLIC_ERROR_UNUSUAL_ACTIVITY"),"security challenge")?
+        }
+        if exports.downloaded(stage)? is .Some(path) { return exports.store(j, path, dir)? }
+    }
+    fail fault.stop("no completed export, check Flow before taking further action")
+}
+
+priv fn exports.deliver(j: ExportJob, dir: str, move report: J, move file: J) -> J needs { Sys } fails { Stop } {
+    report.set("files", json.list([file.clone()]))
+    report.set("state", json.s("complete"))
+    report.set("submitted", json.b(true))
+    if j.out.is_some() { report.set("output_saved", json.b(false)) }
+    flow.save_result(dir, mut report)
+    if j.out is .Some(out) {
+        let path = file.word("path")
+        match (try output.publish(path, out, j.media, file.word("ext"))) {
+            .Ok(dest) => {
+                report.set("output_saved", json.b(true))
+                file.set("local_path", json.s(path))
+                file.set("path", json.s(dest))
+                report.set("files", json.list([file]))
+            },
+            .Err(e) => {
+                report.set("output_error", json.s(e.full()))
+                report.set("state", json.s("delivery_failed"))
+                report.set("code", json.s("delivery_failed"))
+                report.set("detail", json.s("export saved locally, copy the local file to a new destination"))
+                report.set("next", json.s("copy_local_file"))
+                flow.save_result(dir, mut report)
+                fail fault.report(report)
+            },
+        }
+        flow.save_result(dir, mut report)
+    }
+    report
+}
+
+pub fn exports.run(mut b: Browser, input: J, submit: bool) -> J needs { Sys } fails { Stop } {
+    let j = exports.parse(input)?
+    fault.need(b.project == .Some(j.project),"wrong export project")?
+    if submit { j.validate(true)? }
+    let report = j.report()
+    let options = exports.menu(mut b,"open", report)?
+    if !submit { report.set("offers", options.copy_at("offers")); return report }
+    report.set("credits", j.quote(options)?)
+    let selection = report.clone()
+    selection.set("detail_path", options.copy_at("detail_path"))
+    let dir = batch.reserve_dir(fault.some(j.id,"missing export id")?, .None)?
+    let lock = flow.activity(dir)?
+    defer host.close(move lock)
+    report.set("state", json.s("preparing"))
+    flow.save(dir, report)?
+    let stage = host.join(dir,"incoming")
+    match (try exports.submit(mut b, j, dir, stage, selection, mut report)) {
+        .Ok(file) => {
+            let _ = (try host.remove(stage)).is_ok()
+            exports.deliver(j, dir, report, file)?
+        },
+        .Err(e) => {
+            let failed = diagnostics.stopped(report, json.of([("operation", json.s("upscale"))]), e)
+            flow.save_result(dir, mut failed)
+            fail fault.report(failed)
+        },
+    }
+}
+
+test "export quote requires one enabled unambiguous offer within the limit" {
+    let j = ExportJob { project: std.Uuid.nil(), media: std.Uuid.nil(), id: .None, video: true, size:"4K", out: .None, cap: 50, unpriced: false }
+    for (enabled, ambiguous, credits, approved) in [
+        (true, false, J.Null, false), (true, false, json.n(50), true), (true, false, json.n(51), false),
+        (false, false, json.n(10), false), (true, true, json.n(10), false), (true, false, json.s("0"), false)
+    ] {
+        let row = json.of([("resolution", json.s("4K")), ("enabled", json.b(enabled)), ("ambiguous", json.b(ambiguous)), ("credits", credits.clone())])
+        assert (try j.quote(json.of([("offers", json.list([row.clone()]))]))).is_ok() == approved
+        assert (try j.quote(json.of([("offers", json.list([row.clone(), row]))]))).is_err()
+    }
+    j.video = false
+    j.size = "8K"
+    j.cap = 0
+    for (size, price, unpriced, ok) in [("4K", json.n(0), false, false), ("8K", J.Null, false, false), ("8K", json.n(0), false, true), ("8K", J.Null, true, true), ("8K", json.n(1), true, false)] {
+        j.unpriced = unpriced
+        let row = json.of([("resolution", json.s(size)), ("enabled", json.b(true)), ("ambiguous", json.b(false)), ("credits", price.clone())])
+        assert (try j.quote(json.of([("offers", json.list([row]))]))).is_ok() == ok
+    }
+}
+
+test "embedded Flow quote parser distinguishes per-video, flat and ambiguous prices" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, u64)> = [
+            ("Generating will use 0 credits", 0), ("Uses 20 credits", 20), ("Zużywa 20 kredytów", 20),
+            ("20 credits per generation", 20), ("20 credits per video", 40), ("Cost: 20", 20),
+            ("Costs 20 credits", 20), ("Credits: 20", 20), ("Kosztuje 20 kredytów", 20),
+            ("Free", 0), ("Bezpłatnie", 0), ("10 kredytu", 10),
+        ]
+        let labels: Vec<str> = []
+        let expected: Vec<J> = []
+        for (label, amount) in cases {
+            labels.push(label.clone())
+            expected.push(json.of([("credits", json.n(amount)), ("ambiguous", json.b(false))]))
+        }
+        for label in ["", "10 or 20 credits", "9007199254740992 credits"] {
+            labels.push(label.clone())
+            expected.push(json.of([("credits", .Null), ("ambiguous", json.b(!label.is_empty()))]))
+        }
+        let cmd = std.sys.command("/usr/bin/env")
+        std.sys.arg(mut cmd, "node")
+        std.sys.arg(mut cmd, "-e")
+        std.sys.arg(mut cmd, "const parse = (${scripts.credits_js()}); console.log(JSON.stringify(${json.strs(labels).show()}.map(s => parse(s, 2))))")
+        let out = std.sys.Process.run(cmd)?
+        assert json.parse(out.stdout)? == json.list(expected)
+    }
+}
+
+test "download staging accepts only one complete nonempty export" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, host.RawFs } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodflow")?
+        defer tmp.close()?
+        let dir = tmp.path().clone()
+        let final = host.join(dir, "video.mp4")
+        let part = "$final.crdownload"
+        assert exports.downloaded(dir)?.is_none()
+        host.write_new(part, "in progress")?
+        assert exports.downloaded(dir)?.is_none()
+        host.rename(part, final)?
+        assert (try exports.downloaded(dir)).is_err()
+        let menu = scripts.menu_js()
+        host.write_over(final, menu)?
+        assert exports.downloaded(dir)? == .Some(final)
+        host.write_new(host.join(dir, "other.mp4"), menu)?
+        assert (try exports.downloaded(dir)).is_err()
+    }
+}

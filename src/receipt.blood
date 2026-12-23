@@ -1,0 +1,47 @@
+namespace bloodflow
+
+pub fn storage.save(dir: str, name: str, v: J) needs { Sys } fails { Stop } {
+    host.write_over("$dir/pending", v.encode())?
+    host.rename("$dir/pending", "$dir/$name")?
+    host.sync_dir(dir)?
+}
+
+pub fn flow.save(dir: str, v: J) needs { Sys } fails { Stop } { storage.save(dir, "status.json", v)? }
+
+pub fn flow.save_result(dir: str, mut report: J) needs { Sys } {
+    if (try flow.save(dir, report)).is_ok() { return }
+    report.set("status_write_failed", json.b(true))
+    report.set("retry", json.b(false))
+    let .Some(id) = report.id_at("id") else { return }
+    let .Ok(.Some(folder)) = try batch.emergency_dir(id) else { return }
+    if (try host.make_dir(folder)).is_ok() && (try flow.save(folder, report)).is_ok() {
+        let _ = (try host.sync_dir(host.parent(folder))).is_ok()
+    }
+}
+
+pub fn flow.activity(dir: str) -> std.os.Fd needs { Sys } fails { Stop } {
+    let fd = host.open_new("$dir/active")?
+    if (try host.lock(fd)) is .Err(e) { host.close(move fd)
+        fail e }
+    move fd
+}
+
+pub fn storage.uuid(raw: str) -> std.Uuid fails { Stop } {
+    if json.parse_id(raw) is .Some(id) { return id }
+    let i: u64 = 0
+    for c in raw.chars() {
+        if !((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9') || c == '-') {
+            let ch = std.text.from_scalar(c)
+            fail fault.stop("invalid character: found `$ch` at $i")
+        }
+        i += 1
+    }
+    let groups = raw.split("-")
+    if groups.len() == 1 { fail fault.stop("invalid length: found ${raw.len()}") }
+    fault.need(groups.len() == 5, "invalid group count: expected 5, found ${groups.len()}")?
+    let sizes: Vec<u64> = [8, 4, 4, 4, 12]
+    for k in 0..5 {
+        fault.need(groups[k].len() == sizes[k], "invalid group length in group $k: expected ${sizes[k]}, found ${groups[k].len()}")?
+    }
+    fail fault.stop("invalid UUID")
+}
